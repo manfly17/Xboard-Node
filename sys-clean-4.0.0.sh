@@ -357,6 +357,29 @@ cleanup_apt_indexes() {
     fi
 }
 
+# APT 的模拟/卸载操作可能重新生成 pkgcache.bin 和 srcpkgcache.bin。
+# 深度清理在所有 APT 操作结束后再次删除，避免紧接着运行安全清理又释放同一批缓存。
+cleanup_apt_regenerated_caches() {
+    local freed=0 file bytes
+    echo
+    info "清理深度清理过程中由 APT 重新生成的缓存..."
+    for file in /var/cache/apt/pkgcache.bin /var/cache/apt/srcpkgcache.bin; do
+        if [[ -f "$file" ]]; then
+            bytes="$(stat -c '%s' -- "$file" 2>/dev/null || echo 0)"
+            if rm -f -- "$file"; then
+                freed=$((freed + bytes))
+            else
+                warn "无法清理 APT 缓存：$file"
+            fi
+        fi
+    done
+    if (( freed > 0 )); then
+        log "已清理 APT 操作重新生成的缓存，释放约 $(format_size "$freed")。"
+    else
+        info "没有发现 APT 重新生成的二进制缓存。"
+    fi
+}
+
 
 review_optional_packages() {
     local pkg simulation
@@ -697,6 +720,8 @@ system_cleanup() {
         clean_apt_autoremove_review
         review_optional_packages
         cleanup_apt_indexes
+        # 必须放在所有 APT 模拟/卸载操作之后，防止缓存被重新生成。
+        cleanup_apt_regenerated_caches
     else
         clean_crash "$days"
     fi
