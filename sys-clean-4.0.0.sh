@@ -270,14 +270,24 @@ show_disk_summary() {
 # ==================================================
 
 apt_is_busy() {
+    # 检查真正运行中的 APT / dpkg 软件包管理进程。
+    # unattended-upgrade-shutdown --wait-for-signal 不属于实际更新进程。
     if process_pattern_running '(^|/)(apt|apt-get|dpkg|unattended-upgrade)([[:space:]]|$)'; then
         return 0
     fi
+
+    # 检查锁文件是否被进程实际占用，而不是仅检查文件是否存在。
     if command -v fuser >/dev/null 2>&1; then
-        fuser /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock \
-              /var/lib/apt/lists/lock /var/cache/apt/archives/lock \\
-              >/dev/null 2>&1 && return 0
+        if fuser -s \
+            /var/lib/dpkg/lock-frontend \
+            /var/lib/dpkg/lock \
+            /var/lib/apt/lists/lock \
+            /var/cache/apt/archives/lock \
+            >/dev/null 2>&1; then
+            return 0
+        fi
     fi
+
     return 1
 }
 
