@@ -30,7 +30,7 @@
 
 set -Eeuo pipefail
 
-VERSION="4.1.0"
+SCRIPT_VERSION="4.1.0"
 SCRIPT_NAME="Linux VPS 系统清理工具"
 
 # ==================================================
@@ -1835,7 +1835,7 @@ main_menu() {
 
         echo -e "${CYAN}"
         echo "=================================================="
-        echo "          Linux VPS 系统清理工具 v${VERSION}"
+        echo "          Linux VPS 系统清理工具 v${SCRIPT_VERSION}"
         echo "系统：${OS_NAME}"
         echo "=================================================="
         echo -e "${NC}"
