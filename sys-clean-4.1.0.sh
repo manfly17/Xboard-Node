@@ -1835,8 +1835,8 @@ main_menu() {
 
         echo -e "${CYAN}"
         echo "=================================================="
-        echo "          $SCRIPT_NAME v$VERSION"
-        echo "系统：$OS_NAME"
+        echo "          Linux VPS 系统清理工具 v${VERSION}"
+        echo "系统：${OS_NAME}"
         echo "=================================================="
         echo -e "${NC}"
 
@@ -1870,7 +1870,7 @@ main_menu() {
         echo "----------------------------------------------------"
         echo
 
-        if ! read -r -p "请选择操作 [0-5]: " choice; then
+        if ! read -r -p "请选择操作 [0-6]: " choice; then
             echo
             log "输入流已结束，退出。"
             exit 0
