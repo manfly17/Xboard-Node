@@ -39,7 +39,7 @@ bash /root/sys-clean.sh
 #### 下载并运行
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/manfly17/Xboard-Node/refs/heads/dev/install-deps.sh \
+curl -fsSL https://raw.githubusercontent.com/manfly17/Xboard-Node/refs/heads/dev/install-deps-2.0.9.sh \
   -o /root/install-deps.sh &&
 chmod +x /root/install-deps.sh &&
 bash /root/install-deps.sh
