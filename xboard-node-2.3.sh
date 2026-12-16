@@ -300,6 +300,66 @@ YAML
     esac
 )
 
+# 只有包含有效内核与至少一个节点的配置才视为已初始化。
+# 空文件、空对象、空实例及仓库模板均视为尚未配置；非空但结构损坏则单独报错。
+config_state() {
+    python3 - "$PROJECT_DIR/config/config.yml" <<'PY_CONFIG_STATE'
+import json, pathlib, sys
+p=pathlib.Path(sys.argv[1])
+if not p.is_file() or p.stat().st_size == 0:
+    raise SystemExit(1)
+raw=p.read_text(encoding="utf-8")
+try:
+    data=json.loads(raw)
+except Exception:
+    try:
+        import yaml
+        data=yaml.safe_load(raw)
+    except ImportError:
+        try:
+            from ruamel.yaml import YAML
+            data=YAML(typ="safe").load(raw)
+        except ImportError:
+            raise SystemExit(2)
+        except Exception:
+            raise SystemExit(2)
+    except Exception:
+        raise SystemExit(2)
+if not isinstance(data,dict) or not data:
+    raise SystemExit(1)
+instances=data.get("instances")
+if instances is None:
+    if not isinstance(data.get("kernel"),dict):
+        raise SystemExit(2)
+    instances=[data]
+elif not isinstance(instances,list):
+    raise SystemExit(2)
+if not instances:
+    raise SystemExit(1)
+for inst in instances:
+    if not isinstance(inst,dict):
+        raise SystemExit(2)
+    kernel=inst.get("kernel")
+    if not isinstance(kernel,dict):
+        raise SystemExit(2)
+    if kernel.get("type") not in ("singbox","xray"):
+        raise SystemExit(2)
+    nodes=inst.get("nodes")
+    if nodes is None:
+        # 单节点配置由 panel.node_id 表示
+        panel=inst.get("panel")
+        if not isinstance(panel,dict) or not panel.get("node_id"):
+            raise SystemExit(1)
+    elif not isinstance(nodes,list):
+        raise SystemExit(2)
+    elif not nodes:
+        raise SystemExit(1)
+    elif any(not isinstance(n,dict) or not n.get("node_id") for n in nodes):
+        raise SystemExit(2)
+raise SystemExit(0)
+PY_CONFIG_STATE
+}
+
 # -------------------- 安装项目 --------------------
 install_project() {
     check_dependencies || return 1
@@ -335,23 +395,33 @@ install_flow() {
 }
 
 configure_install() {
-    local regen=no start_confirm config_choice
-    if [[ -f "$PROJECT_DIR/config/config.yml" ]]; then
-        echo
-        yellow "检测到已有节点配置。"
-        echo "1. 保留现有配置，仅检查 / 修复运行配置"
-        echo "2. 重新生成节点配置（不会自动创建永久备份）"
-        read -r -p "请选择 [1]： " config_choice || return 1
-        config_choice="${config_choice:-1}"
-        case "$config_choice" in
-            1) regen=no ;;
-            2) regen=yes ;;
-            *) red "无效选择，请输入 1 或 2。"; return 1 ;;
-        esac
-    else
-        green "未检测到现有节点配置，将生成新配置。"
-        regen=yes
-    fi
+    local regen=no config_choice
+    local config_rc=0
+    config_state || config_rc=$?
+    case "$config_rc" in
+        0)
+            echo
+            yellow "检测到有效的节点配置。"
+            echo "1. 保留现有配置，仅检查 / 修复运行配置"
+            echo "2. 重新生成节点配置"
+            read -r -p "请选择 [1]： " config_choice || return 1
+            config_choice="${config_choice:-1}"
+            case "$config_choice" in
+                1) regen=no ;;
+                2) regen=yes ;;
+                *) red "无效选择，请输入 1 或 2。"; return 1 ;;
+            esac
+            ;;
+        1)
+            green "当前没有有效节点配置，将进入新配置向导。"
+            regen=yes
+            ;;
+        *)
+            red "检测到 config.yml 非空但格式或结构异常。为避免覆盖现有数据，已停止初始化。"
+            red "请先检查配置文件，或确认后手动移走该文件再重新初始化。"
+            return 1
+            ;;
+    esac
 
     if [[ "$regen" == no ]]; then
         if [[ ! -f "$PROJECT_DIR/compose.yml" ]]; then
@@ -365,24 +435,12 @@ configure_install() {
     fi
 
     echo
-    blue "========== 初始化完成 =========="
+    blue "========== 初始化完成，正在启动节点 =========="
     echo "配置文件：$PROJECT_DIR/config/config.yml"
     echo "运行方式：Docker Compose"
-    read -r -p "是否立即启动节点？[y/N]： " start_confirm || return 1
-    if [[ "$start_confirm" =~ ^[Yy]$ ]]; then
-        apply_container || return 1
-        green "Xboard-Node 已启动并通过运行状态检查。"
-    else
-        if docker inspect "$CONTAINER" >/dev/null 2>&1 &&
-           [[ "$(docker inspect -f '{{.State.Running}}' "$CONTAINER" 2>/dev/null)" == true ]]; then
-            # 将旧运行状态记录给外层事务：若后续步骤失败并回滚，恢复原容器状态。
-            restart=yes
-            compose stop "$SERVICE" || return 1
-            yellow "已完成初始化，节点按你的选择保持停止状态。"
-        else
-            yellow "已完成初始化，节点暂未启动；需要时可通过主菜单 2 启动节点。"
-        fi
-    fi
+    # 初始化成功即应用配置并启动容器，不再二次询问；失败时由外层事务回滚。
+    apply_container || return 1
+    green "Xboard-Node 已启动并通过运行状态检查。"
 
     install_manager_command || return 1
 }
@@ -1946,7 +2004,7 @@ full_uninstall() {
     local offline delete_confirm
     echo
     red "========== 完整卸载 =========="
-    yellow "卸载不会自动备份。若要删除项目，请先手动备份并将备份移出项目目录。"
+    yellow "此操作将移除节点容器；是否删除项目目录将在后续步骤单独确认。"
     if ! require_docker; then
         yellow "无法确认容器状态。保留项目目录、节点配置和证书。"
         read -r -p "仅删除 xbnode 管理命令和管理配置？[y/N]: " offline || return 1
@@ -1985,8 +2043,8 @@ uninstall_menu() {
     while true; do
         echo
         blue "========== 卸载选项 =========="
-        echo "1. 停止并移除节点运行实例（保留程序、配置和手动备份）"
-        echo "2. 卸载节点程序（配置和备份默认保留）"
+        echo "1. 停止并删除 Docker 容器（保留程序、配置和手动备份）"
+        echo "2. 卸载 Xboard-Node 管理程序及容器（配置和备份默认保留）"
         echo "0. 返回主菜单"
         echo
         read -r -p "请选择 [0-2]： " choice || return 1
@@ -2015,7 +2073,11 @@ show_menu() {
         command -v "$cmd" >/dev/null 2>&1 || missing+=("$cmd")
     done
     if ((${#missing[@]})); then yellow "缺少工具：${missing[*]}（部分操作不可用）"; fi
-    if [[ -f "$PROJECT_DIR/config/config.yml" ]]; then green "安装状态：已配置"; else yellow "安装状态：未配置"; fi
+    local cfg_rc=0
+    config_state >/dev/null 2>&1 || cfg_rc=$?
+    if ((cfg_rc==0)); then green "安装状态：已配置"
+    elif ((cfg_rc==1)); then yellow "安装状态：未配置"
+    else red "安装状态：配置异常（请检查 config.yml）"; fi
     if docker ps --format '{{.Names}}' 2>/dev/null | grep -qx "$CONTAINER"; then
         green "服务状态：运行中"
     else
