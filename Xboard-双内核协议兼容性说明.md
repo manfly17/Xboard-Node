@@ -1,6 +1,6 @@
 # Xboard 双内核协议兼容性说明
 
-**适用对象：** `xbnode`、`AriNode` 2.3 管理脚本  
+**适用对象：** `xbnode`、`AriNode` 管理脚本  
 **内核：** Sing-box、Xray
 
 本文档区分三个层次：
