@@ -2002,7 +2002,7 @@ show_menu() {
     echo " 8. 编辑节点配置"
     echo " 9. 自定义 DNS 解锁 IP"
     echo "10. 高级功能"
-    echo "11. 卸载节点"
+    echo "11. 卸载 Xboard-Node"
     echo " 0. 退出"
     echo
 }
