@@ -335,11 +335,25 @@ install_flow() {
 }
 
 configure_install() {
-    local regen=y
+    local regen=no start_confirm config_choice
     if [[ -f "$PROJECT_DIR/config/config.yml" ]]; then
-        read -r -p "已有配置，是否重新生成？[Y/n]: " regen || return 1
+        echo
+        yellow "检测到已有节点配置。"
+        echo "1. 保留现有配置，仅检查 / 修复运行配置"
+        echo "2. 重新生成节点配置（不会自动创建永久备份）"
+        read -r -p "请选择 [1]： " config_choice || return 1
+        config_choice="${config_choice:-1}"
+        case "$config_choice" in
+            1) regen=no ;;
+            2) regen=yes ;;
+            *) red "无效选择，请输入 1 或 2。"; return 1 ;;
+        esac
+    else
+        green "未检测到现有节点配置，将生成新配置。"
+        regen=yes
     fi
-    if [[ "$regen" =~ ^[Nn]$ ]]; then
+
+    if [[ "$regen" == no ]]; then
         if [[ ! -f "$PROJECT_DIR/compose.yml" ]]; then
             repair_compose || return 1
         fi
@@ -349,15 +363,27 @@ configure_install() {
         # 到 DNS 选择完成前不写入配置，取消时无需还原目录。
         generate_config || return 1
     fi
-    local start_confirm
-    if [[ "$1" == menu ]] && docker inspect "$CONTAINER" >/dev/null 2>&1 && [[ ! "$regen" =~ ^[Nn]$ ]]; then
-        read -r -p "是否立即重建容器应用新配置？[y/N]: " start_confirm || return 1
-        if [[ "$start_confirm" =~ ^[Yy]$ ]]; then apply_container || return 1; else yellow "尚未应用变更，请用菜单 2 启动或更新容器。"; fi
+
+    echo
+    blue "========== 初始化完成 =========="
+    echo "配置文件：$PROJECT_DIR/config/config.yml"
+    echo "运行方式：Docker Compose"
+    read -r -p "是否立即启动节点？[y/N]： " start_confirm || return 1
+    if [[ "$start_confirm" =~ ^[Yy]$ ]]; then
+        apply_container || return 1
+        green "Xboard-Node 已启动并通过运行状态检查。"
+    else
+        if docker inspect "$CONTAINER" >/dev/null 2>&1 &&
+           [[ "$(docker inspect -f '{{.State.Running}}' "$CONTAINER" 2>/dev/null)" == true ]]; then
+            # 将旧运行状态记录给外层事务：若后续步骤失败并回滚，恢复原容器状态。
+            restart=yes
+            compose stop "$SERVICE" || return 1
+            yellow "已完成初始化，节点按你的选择保持停止状态。"
+        else
+            yellow "已完成初始化，节点暂未启动；需要时可通过主菜单 2 启动节点。"
+        fi
     fi
-    if [[ "$1" == install ]]; then
-        read -r -p "是否立即启动 Xboard-Node？[y/N]: " start_confirm || return 1
-        if [[ "$start_confirm" =~ ^[Yy]$ ]]; then apply_container || return 1; else yellow "尚未应用变更，请用菜单 2 启动或更新容器。"; fi
-    fi
+
     install_manager_command || return 1
 }
 # 2.1 的根目录文件仅用于兼容旧挂载和旧备份。
@@ -488,8 +514,9 @@ DNSREAD
 choose_install_dns() {
     local answer current
     blue "========== 自定义 DNS 解锁 IP =========="
-    echo "新安装默认启用自定义 DNS；直接回车将使用默认 DNS IP 1.1.1.1。"
-    read -r -p "是否启用自定义 DNS 解锁 IP？[Y/n]： " answer || return 1
+    echo "新安装默认启用自定义 DNS。"
+    echo "直接回车将启用自定义 DNS，并采用默认地址 1.1.1.1。"
+    read -r -p "是否启用自定义 DNS？[Y/n]： " answer || return 1
     answer="${answer:-y}"
     case "$answer" in
         y|Y|yes|YES|Yes)
@@ -709,7 +736,7 @@ generate_config() {
     echo "1. Sing-box"
     echo "2. Xray"
     local kernel_choice kernel
-    read -r -p "请选择 [1]: " kernel_choice
+    read -r -p "请选择运行内核 [1]： " kernel_choice
     kernel_choice="${kernel_choice:-1}"
     case "$kernel_choice" in
         1) kernel="singbox" ;;
@@ -1527,15 +1554,16 @@ restore_backup() {
     echo "可用备份："
     local i=1
     for f in "${archives[@]}"; do printf ' %2d. %s\n' "$i" "$f"; ((i+=1)); done
-    read -r -p "请输入备份编号（输入 0 取消，不能留空）： " choice
+    read -r -p "请输入备份编号（输入 0 取消，不能留空）： " choice || return 1
     [[ "$choice" =~ ^[0-9]{1,9}$ ]] || { red "请输入 1 至 9 位数字，输入 0 可取消恢复。"; return 1; }
     choice=$((10#$choice))
-    if ((choice==0)); then return 0; fi
+    # 返回 2 表示用户主动取消；上层菜单不应再额外 pause。
+    if ((choice==0)); then return 2; fi
     ((choice<=${#archives[@]})) || { red "备份编号超出范围。"; return 1; }
     local archive="$backup_dir/${archives[$((choice-1))]}"
     validate_backup_archive "$archive" || return 1
-    read -r -p "恢复将覆盖当前 compose/config/DNS 文件，输入 RESTORE 确认： " confirm
-    [[ "$confirm" == "RESTORE" ]] || return 0
+    read -r -p "恢复将覆盖当前 compose/config/DNS 文件，输入 RESTORE 确认： " confirm || return 1
+    [[ "$confirm" == "RESTORE" ]] || return 2
     require_docker || return 1
     transaction restore_files "$archive"
 }
@@ -1613,6 +1641,7 @@ version_upgrade_menu() {
 }
 
 backup_menu() {
+    local rc
     while true; do
         echo
         blue "========== 备份与恢复管理 =========="
@@ -1624,18 +1653,21 @@ backup_menu() {
         case "$sub" in
             1) backup_all || red "备份失败。"; pause ;;
             2) list_backups; pause ;;
-            3) restore_backup || red "恢复失败。"; pause ;;
+            3)
+                if restore_backup; then
+                    pause
+                else
+                    rc=$?
+                    if ((rc != 2)); then
+                        red "恢复失败。"
+                        pause
+                    fi
+                fi
+                ;;
             0) return 0 ;;
             *) red "无效选择。"; pause ;;
         esac
     done
-}
-
-dsom_menu() {
-    echo
-    yellow "当前 Xboard-Node 后端没有 AriNode DSOM 动态 SOCKS5 管理接口。"
-    echo "此菜单项仅为统一两套脚本的菜单编号；不会执行任何操作。"
-    pause
 }
 
 advanced_menu() {
@@ -1645,15 +1677,13 @@ advanced_menu() {
         echo "1. 版本与升级管理"
         echo "2. 备份与恢复管理"
         echo "3. 协议 / TLS / 证书检查"
-        echo "4. 后端专项功能"
         echo "0. 返回主菜单"
         echo
-        read -r -p "请选择 [0-4]： " choice || return 1
+        read -r -p "请选择 [0-3]： " choice || return 1
         case "$choice" in
             1) version_upgrade_menu ;;
             2) backup_menu ;;
             3) certificate_status_check || red "协议 / TLS / 证书检查未通过。"; pause ;;
-            4) dsom_menu ;;
             0) return 0 ;;
             *) red "无效选择。"; pause ;;
         esac
@@ -2024,12 +2054,12 @@ main_menu() {
             6) logs_node || red "日志查看失败。"; pause ;;
             7) show_config || red "查看配置失败。"; pause ;;
             8) edit_config || red "编辑或校验配置失败。"; pause ;;
-            9) manage_custom_dns || red "自定义 DNS 操作失败。"; pause ;;
+            # DNS 管理菜单内部已对实际操作和错误输入 pause；返回主菜单时不再重复暂停。
+            9) manage_custom_dns || red "自定义 DNS 操作失败。" ;;
             10) advanced_menu || red "操作失败" ;;
             11)
                 uninstall_menu || red "卸载未完成"
-                [[ ! -f "$MANAGER_CONFIG" ]] && exit 0
-                pause ;;
+                [[ ! -f "$MANAGER_CONFIG" ]] && exit 0 ;;
             0) exit 0 ;;
             *) red "无效选项。"; pause ;;
         esac
