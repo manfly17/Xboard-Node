@@ -21,18 +21,75 @@ MANAGER_CONFIG="/etc/xboard-node-manager.conf"
 PROJECT_DIR="$DEFAULT_DIR"
 SELF_PATH="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || realpath "${BASH_SOURCE[0]}")"
 # -------------------- 基础函数 --------------------
-green()  { printf '\033[32m%s\033[0m\n' "$*"; }
-yellow() { printf '\033[33m%s\033[0m\n' "$*"; }
-red()    { printf '\033[31m%s\033[0m\n' "$*" >&2; }
-blue()   { printf '\033[36m%s\033[0m\n' "$*"; }
+# 仅用于终端显示，输入提示不插入颜色控制符。
+ui_tty() { [[ -t 1 && ${TERM:-} != dumb && -z ${NO_COLOR:-} ]]; }
+ui_text() {
+    if [[ -n "$1" ]] && ui_tty; then
+        printf '\033[%sm%s\033[0m' "$1" "$2"
+    else
+        printf '%s' "$2"
+    fi
+}
+green()  { ui_text 32 "$*"; printf '\n'; }
+yellow() { ui_text 33 "$*"; printf '\n'; }
+red()    { { ui_text 31 "$*"; printf '\n'; } >&2; }
+blue()   { ui_text 36 "$*"; printf '\n'; }
+
+ui_heading() {
+    ui_text "1;${2:-36}" "  $1"
+    printf '\n'
+    ui_text "${2:-36}" '  ────────────────────────────────────'
+    printf '\n'
+}
+ui_field() {
+    printf '  %s  ' "$1"
+    ui_text "${3:-}" "$2"
+    printf '\n'
+}
+ui_item() {
+    local number tone="${3:-1;36}"
+    if [[ "$1" == 0 ]]; then tone=1; fi
+    printf -v number '  %2s.' "$1"
+    ui_text "$tone" "$number"
+    printf '  %s\n' "$2"
+}
+# 两个汉字或四个英文字符的标签，续行与正文对齐。
+ui_note() {
+    local tone="$1" line
+    ui_text "1;$tone" "  $2"
+    ui_text "$tone" "  $3"
+    printf '\n'
+    shift 3
+    for line in "$@"; do
+        ui_text "$tone" "        $line"
+        printf '\n'
+    done
+}
+ui_main_items() {
+    echo
+    ui_item 1 "安装 / 初始化节点"
+    ui_item 2 "启动节点"
+    ui_item 3 "停止节点"
+    ui_item 4 "重启节点"
+    ui_item 5 "查看运行状态"
+    ui_item 6 "查看实时日志"
+    echo
+    ui_item 7 "查看节点配置"
+    ui_item 8 "编辑节点配置"
+    ui_item 9 "自定义 DNS 解锁 IP"
+    ui_item 10 "高级功能"
+    ui_item 11 "卸载 $1"
+    ui_item 0 "退出"
+    echo
+}
 pause() {
     echo
-    read -r -p "按回车键继续..." _ || true
+    read -r -p "  按回车键继续…" _ || true
 }
 
 confirm_yes_default_yes() {
     local prompt="$1" answer
-    read -r -p "$prompt [Y/n]: " answer || return 2
+    read -r -p "  $prompt [Y/n]： " answer || return 2
     case "$answer" in
         ""|[Yy]|[Yy][Ee][Ss]) return 0 ;;
         [Nn]|[Nn][Oo]) return 1 ;;
@@ -940,7 +997,8 @@ install_project() {
     check_dependencies || return 1
     validate_project_path || return 1
     echo
-    blue "项目固定安装目录：$PROJECT_DIR"
+    ui_heading "Xboard-Node 安装 / 初始化"
+    ui_field "固定目录" "$PROJECT_DIR"
     [[ ! -L "$PROJECT_DIR/.git" ]] || { red "拒绝符号链接仓库。"; return 1; }
     check_managed_paths config compose.yml config/config.yml config/config.yml.example || return 1
     if [[ -d "$PROJECT_DIR/.git" ]]; then
@@ -979,10 +1037,11 @@ configure_install() {
     case "$config_rc" in
         0)
             echo
-            yellow "检测到有效的节点配置。"
-            echo "1. 保留现有配置，仅检查 / 修复运行配置"
-            echo "2. 重新生成节点配置"
-            read -r -p "请选择 [1]： " config_choice || return 1
+            ui_heading "检测到有效的节点配置"
+            ui_item 1 "保留现有配置，仅检查或修复运行配置"
+            ui_item 2 "重新生成节点配置"
+            echo
+            read -r -p "  请选择 [1]： " config_choice || return 1
             config_choice="${config_choice:-1}"
             case "$config_choice" in
                 1) regen=no ;;
@@ -1023,9 +1082,9 @@ configure_install() {
     fi
 
     echo
-    blue "========== 初始化完成，正在启动节点 =========="
-    echo "配置文件：$PROJECT_DIR/config/config.yml"
-    echo "运行方式：Docker Compose"
+    ui_heading "初始化完成，正在启动节点"
+    ui_field "配置文件" "$PROJECT_DIR/config/config.yml"
+    ui_field "运行方式" "Docker Compose"
     # 初始化成功即应用配置并启动容器，不再二次询问；失败时由外层事务回滚。
     apply_container || return 1
     green "Xboard-Node 已启动并通过运行状态检查。"
@@ -1205,10 +1264,11 @@ PY_DNS_VALIDATE
 
 choose_install_dns() {
     local answer current
-    blue "========== 自定义 DNS 解锁 IP =========="
-    echo "新装默认启用自定义 DNS，默认地址为 1.1.1.1。"
-    echo "回车启用，下一步可确认或修改地址。输入 n 使用系统 DNS。"
-    read -r -p "是否启用自定义 DNS？[Y/n]： " answer || return 1
+    ui_heading "自定义 DNS 解锁 IP"
+    ui_note 36 "默认" "新装默认启用自定义 DNS，地址为 1.1.1.1。" \
+                     "回车后可修改地址，输入 n 使用系统 DNS。"
+    echo
+    read -r -p "  是否启用自定义 DNS？[Y/n]： " answer || return 1
     answer="${answer:-y}"
     case "$answer" in
         [Yy]|[Yy][Ee][Ss])
@@ -1218,11 +1278,11 @@ choose_install_dns() {
                 current="$(dns_value prompt)" || current=""
             fi
             if [[ -z "$current" ]]; then
-                read -r -p "当前 DNS 配置不一致，请明确输入新的 DNS IP： " DNS_IP || return 1
+                read -r -p "  当前 DNS 配置不一致，请明确输入新的 DNS IP： " DNS_IP || return 1
                 [[ -n "$DNS_IP" ]] || return 1
             else
                 [[ "$current" =~ ^[0-9a-fA-F:.]+$ ]] || current="1.1.1.1"
-                read -r -p "请输入 DNS 解锁 IP [${current}]： " DNS_IP || return 1
+                read -r -p "  请输入 DNS 解锁 IP [${current}]： " DNS_IP || return 1
                 DNS_IP="${DNS_IP:-$current}"
             fi
             DNS_IP="$(normalize_dns_ip "$DNS_IP")" || {
@@ -1484,12 +1544,12 @@ generate_config() {
     [[ -d "$PROJECT_DIR/config" ]] || { red "找不到 config 目录"; return 1; }
 
     echo
-    blue "========== Xboard-Node 配置生成 =========="
-    echo "请选择内核："
-    echo "1. Sing-box"
-    echo "2. Xray"
+    ui_heading "选择运行内核"
+    ui_item 1 "Sing-box"
+    ui_item 2 "Xray"
     local kernel_choice kernel
-    read -r -p "请选择运行内核 [1]： " kernel_choice || return 1
+    echo
+    read -r -p "  请选择运行内核 [1]： " kernel_choice || return 1
     kernel_choice="${kernel_choice:-1}"
     case "$kernel_choice" in
         1) kernel="singbox" ;;
@@ -1498,8 +1558,8 @@ generate_config() {
     esac
     choose_install_dns || return 1
     echo
-    blue "========== Xboard 面板及节点配置 =========="
-    echo "接下来输入面板地址、Token、节点 ID 和证书配置。"
+    ui_heading "Xboard 面板及节点配置"
+    ui_note 36 "向导" "依次填写面板地址、Token、节点 ID 和证书配置。"
     echo
     if ! node_config_python "$kernel"; then
         red "配置生成失败。"
@@ -1514,6 +1574,18 @@ node_config_python() {
     python3 -I - "$PROJECT_DIR" "$1" <<'PY'
 import os, sys, json, shutil, pathlib, subprocess, tempfile, hashlib, ipaddress
 import urllib.parse, urllib.request, urllib.error
+
+def ui_tint(text, code):
+    if code and sys.stdout.isatty() and os.environ.get("TERM") != "dumb" and not os.environ.get("NO_COLOR"):
+        return f"\033[{code}m{text}\033[0m"
+    return str(text)
+
+def ui_item(number, label):
+    print("  " + ui_tint(f"{number:>2}.", "1;36" if number else "1") + "  " + label)
+
+def ui_heading(label):
+    print(ui_tint("  " + label, "1;36"))
+    print(ui_tint("  ────────────────────────────────────", "36"))
 # Python 脚本由 heredoc 提供，交互输入改为从终端读取
 try:
     if sys.argv[2]!="check": sys.stdin = open("/dev/tty", "r")
@@ -2097,7 +2169,8 @@ def decide_certificate(config, kernel):
 
 def requires_local_cert(config, kernel):
     result, detail = decide_certificate(config, kernel)
-    print(f"证书决策：{result}；{detail}")
+    print("  TLS 证书  " + ui_tint({"NEED_CERT":"需要","NO_CERT":"无需普通证书","UNKNOWN":"无法判断"}.get(result,result), "33" if result=="UNKNOWN" else "36"))
+    print("  判断依据  " + str(detail))
     if result == "UNKNOWN":
         raise ValueError("无法安全判断证书需求：" + detail)
     sni = _get_sni(config)
@@ -2118,7 +2191,8 @@ def requires_local_cert(config, kernel):
         c=config["cert_config"]
         if config.get("protocol")=="vmess" and panel_mode=="self": raise ValueError("VMess 不使用自签证书")
         check_panel_pair(c,panel_mode,sni or c.get("domain",""))
-        print(f"面板证书配置已核对（{panel_mode}），跳过本地申请。实际签发需在启动后验证。")
+        print(ui_tint(f"  面板证书配置已核对（{panel_mode}），跳过本地申请。","36"))
+        print("  实际签发结果需在启动后验证。")
         return False, sni
     return True, sni
 
@@ -2126,7 +2200,7 @@ def _ask_cert_domain(default_domain, mode):
     if not default_domain:
         print("面板未返回可用的证书域名，请填写当前节点的域名，或在 Xboard 设置 TLS 的 server_name。")
     while True:
-        domain = ask(f"证书域名 [{default_domain or '必填'}]: ", default_domain)
+        domain = ask(f"  证书域名 [{default_domain or '必填'}]： ", default_domain)
         if not domain:
             print("证书域名不能为空，请重新输入。按 Ctrl+C 可取消。")
             continue
@@ -2152,16 +2226,17 @@ def make_cert(node_id, default_domain="",protocol="",explicit_sni=""):
         try:
             validate_pair(existing_cert,existing_key,default_domain,86400)
         except (ValueError, OSError, subprocess.SubprocessError):
-            print("检测到已有证书，但证书/私钥、有效期或 SNI 校验未通过，需要重新配置。")
+            print("  现有证书未通过校验，请重新配置。\n  请核对证书与私钥是否匹配、有效期和 SNI。")
         else:
-            print(f"检测到节点 {node_id} 已有符合 SNI 的证书；请通过已有证书文件选项明确选择，不按节点 ID 自动复用。")
-    print(f"\n--- 节点 ID {node_id} 的证书设置 ---")
-    print("1. HTTP-01 自动申请")
-    print("2. DNS-01 自动申请（Cloudflare / AliDNS）")
-    print("3. 自签名证书")
-    print("4. 使用已有证书文件")
+            print(f"  节点 {node_id} 已有符合 SNI 的证书，不会自动复用。\n  如需使用，请选择 4 并指定文件。")
+    print()
+    ui_heading(f"节点 {node_id} 的证书设置")
+    ui_item(1, "HTTP-01 自动申请")
+    ui_item(2, "DNS-01 自动申请（Cloudflare / AliDNS）")
+    ui_item(3, "自签名证书")
+    ui_item(4, "使用已有证书文件")
     while True:
-        mode = ask("请选择证书方式 [1]: ", "1")
+        mode = ask("  请选择证书方式 [1]： ", "1")
         if mode in {"1", "2"} and is_ip_name(default_domain):
             if explicit_sni:
                 print("面板 SNI 为 IP，自动申请需要域名。请选用已有 IP 证书，或先在 Xboard 设置 TLS 的 server_name。")
@@ -2173,8 +2248,8 @@ def make_cert(node_id, default_domain="",protocol="",explicit_sni=""):
         print("输入无效，请输入 1、2、3 或 4。")
     if mode == "1":
         domain = _ask_cert_domain(default_domain, "http")
-        email = ask("证书通知邮箱（可留空）：", "")
-        port = ask("HTTP 验证端口 [80]: ", "80")
+        email = ask("  证书通知邮箱（可留空）：", "")
+        port = ask("  HTTP 验证端口 [80]： ", "80")
         if not port.isascii() or not port.isdecimal() or len(port)>5 or not (1 <= int(port) <= 65535):
             raise ValueError("HTTP 验证端口无效")
         cert = {
@@ -2188,19 +2263,21 @@ def make_cert(node_id, default_domain="",protocol="",explicit_sni=""):
         return cert
     if mode == "2":
         domain = _ask_cert_domain(default_domain, "dns")
-        email = ask("证书通知邮箱（可留空）：", "")
-        print("DNS 服务商：1. Cloudflare  2. AliDNS")
-        provider = ask("请选择 [1]: ", "1")
+        email = ask("  证书通知邮箱（可留空）：", "")
+        ui_heading("DNS 服务商")
+        ui_item(1, "Cloudflare")
+        ui_item(2, "AliDNS")
+        provider = ask("  请选择 [1]： ", "1")
         if provider == "1":
             provider_name = "cloudflare"
             env = {
-                "CLOUDFLARE_DNS_API_TOKEN": ask("Cloudflare API Token：")
+                "CLOUDFLARE_DNS_API_TOKEN": ask("  Cloudflare API Token：")
             }
         elif provider == "2":
             provider_name = "alidns"
             env = {
-                "ALICLOUD_ACCESS_KEY_ID": ask("AliDNS AccessKey ID："),
-                "ALICLOUD_ACCESS_KEY_SECRET": ask("AliDNS AccessKey Secret：")
+                "ALICLOUD_ACCESS_KEY_ID": ask("  AliDNS AccessKey ID："),
+                "ALICLOUD_ACCESS_KEY_SECRET": ask("  AliDNS AccessKey Secret：")
             }
         else:
             raise ValueError("不支持的 DNS 服务商")
@@ -2224,8 +2301,8 @@ def make_cert(node_id, default_domain="",protocol="",explicit_sni=""):
             "domain": domain
         }
     if mode == "4":
-        source_cert = ask("宿主机证书文件完整路径：")
-        source_key = ask("宿主机私钥文件完整路径：")
+        source_cert = ask("  宿主机证书文件完整路径：")
+        source_key = ask("  宿主机私钥文件完整路径：")
         if not source_cert or not source_key:
             raise ValueError("证书和私钥路径不能为空")
         cert_src = pathlib.Path(source_cert)
@@ -2295,7 +2372,9 @@ def status_check():
             cert=effective_cert(cfg,inst,n)
             try:
                 local_mode=_panel_cert_mode(cert,local=True)
-                print(f"\n实例 {idx}，节点 {nid}，内核 {kind}，本地证书 {local_mode or '未指定'}")
+                print()
+                ui_heading(f"实例 {idx}  节点 {nid}")
+                print(f"  运行内核  {kind}\n  本地证书  {local_mode or '未指定'}")
                 if local_mode in ("file","content"): check_panel_pair(cert,local_mode,cert.get("domain",""))
                 if not nid or not panel.get("url") or not panel.get("token"):
                     print("未取得普通节点面板凭据或节点 ID，仅完成本地检查；无法确认远端。")
@@ -2350,15 +2429,15 @@ if kernel=="check":
 try:
     kernels=[]
     # 每次重新生成配置时，面板地址和 Token 均由用户重新输入。
-    panel_url = ask("请输入面板地址：")
+    panel_url = ask("  请输入面板地址：")
     if not panel_url or not panel_url.startswith(("http://", "https://")):
         raise ValueError("面板地址必须以 http:// 或 https:// 开头")
     validate_panel_url(panel_url)
-    panel_token = ask("请输入面板 Token：")
+    panel_token = ask("  请输入面板 Token：")
     if not panel_token:
         raise ValueError("Token 不能为空")
     # 节点数量默认 1，不再读取旧配置中的节点数量。
-    count_text = ask("请输入节点数量 [1]： ", "1")
+    count_text = ask("  请输入节点数量 [1]： ", "1")
     if not count_text.isascii() or not count_text.isdecimal() or len(count_text)>2 or not (1 <= int(count_text) <= 30):
         raise ValueError("节点数量必须为 1–30")
     count = int(count_text)
@@ -2367,7 +2446,7 @@ try:
     listeners = []
     for i in range(count):
         while True:
-            node_text = ask(f"请输入第 {i+1} 个节点 ID：")
+            node_text = ask(f"  请输入第 {i+1} 个节点 ID：")
             if not node_text or not node_text.isascii() or not node_text.isdecimal() or len(node_text)>19 or not 0 < int(node_text) <= 2**63-1:
                 print("节点 ID 必须为正整数。")
                 continue
@@ -2378,7 +2457,7 @@ try:
             break
         node_ids.append(node_id)
         node = {"node_id": node_id}
-        print(f"\n正在从 Xboard 查询节点 {node_id} 配置……")
+        print(ui_tint(f"\n  正在从 Xboard 查询节点 {node_id} 配置……","36"))
         node_config = get_node_config(panel_url, panel_token, node_id)
         chosen=select_kernel(node_config,kernel)
         kernels.append(chosen)
@@ -2507,7 +2586,7 @@ _backup_all() (
     green "备份完成："
     echo "$archive"
     echo
-    echo "备份内容："
+    ui_heading "备份内容"
     echo "  compose.yml"
     echo "  config/（包括配置文件、证书及 DNS）"
     if legacy_dns_mount "$PROJECT_DIR"; then echo "  sing_origin.json（旧版挂载）"; fi
@@ -2518,16 +2597,17 @@ dns_status() {
     local current
     current="$(dns_value current)" || { red "无法读取当前 DNS 配置。"; return 1; }
     if [[ "$current" != unconfigured ]] && ! check_compose_mounts >/dev/null; then
-        red "DNS 管理状态：配置与 Compose 挂载不一致。"; return 1
+        red "  DNS 配置与 Compose 挂载不一致。"; return 1
     fi
     if [[ "$current" == unconfigured ]]; then
-        yellow "DNS 管理状态：尚未配置。"
+        ui_field "DNS 配置" "尚未配置" 33
     elif [[ "$current" == system ]]; then
-        yellow "DNS 文件配置：已停用自定义 DNS（目标为宿主机系统 DNS，运行状态需核对）。"
+        ui_field "DNS 配置" "自定义 DNS 已停用，目标为宿主机系统 DNS"
     elif [[ "$current" == legacy ]]; then
-        yellow "DNS 管理状态：检测到旧版 Sing-box DNS 挂载，请通过设置/修改迁移。"
+        ui_field "DNS 配置" "旧版 Sing-box 挂载，请选择 1 迁移" 33
     else
-        green "DNS 文件配置：已启用自定义 DNS（${current}，需重建容器后生效）。"
+        ui_field "DNS 配置" "已启用自定义 DNS" 32
+        ui_field "当前地址" "$current" 1
     fi
 }
 
@@ -2536,11 +2616,11 @@ _set_custom_dns() {
     local current
     if ! current="$(dns_value prompt)"; then
         yellow "当前 DNS 配置不一致。请明确输入新 IP；不会自动采用默认值。"
-        read -r -p "请输入 DNS 解锁 IP： " DNS_IP || return 1
+        read -r -p "  请输入 DNS 解锁 IP： " DNS_IP || return 1
         [[ -n "$DNS_IP" ]] || return 1
     else
         [[ "$current" =~ ^[0-9a-fA-F:.]+$ ]] || current="1.1.1.1"
-        read -r -p "请输入 DNS 解锁 IP [${current}]： " DNS_IP || return 1
+        read -r -p "  请输入 DNS 解锁 IP [${current}]： " DNS_IP || return 1
         DNS_IP="${DNS_IP:-$current}"
     fi
     DNS_IP="$(normalize_dns_ip "$DNS_IP")" || {
@@ -2565,14 +2645,19 @@ manage_custom_dns() {
     require_docker || return 1
     while true; do
         echo
-        blue "========== 自定义 DNS 解锁 IP 管理 =========="
+        ui_heading "自定义 DNS 解锁 IP"
         dns_status || true
         echo
-        echo "1. 设置 / 修改 DNS 解锁 IP（自动识别 Sing-box / Xray）"
-        echo "2. 停用自定义 DNS（使用系统 DNS）"
-        echo "说明：只修改当前配置实际使用的内核 DNS 字段；不会覆盖宿主机 /etc/resolv.conf。"
-        echo "0. 返回主菜单"
-        read -r -p "请选择 [0-2]： " choice || return 1
+        ui_note 36 "说明" "仅显示本地配置，未验证实际 DNS 流量。" \
+                         "只修改在用内核的 DNS（Sing-box / Xray）。" \
+                         "不会改写宿主机的 /etc/resolv.conf。"
+        ui_note 33 "生效" "修改后需重建节点容器。"
+        echo
+        ui_item 1 "设置或修改 DNS 解锁 IP（自动识别内核）"
+        ui_item 2 "停用并切换到宿主机系统 DNS"
+        ui_item 0 "返回主菜单"
+        echo
+        read -r -p "  请选择 [0-2]： " choice || return 1
         case "$choice" in
             1) set_custom_dns || red "DNS 设置失败。"; pause ;;
             2) disable_custom_dns || red "停用 DNS 失败。"; pause ;;
@@ -2632,19 +2717,21 @@ PY_RESOLV_COMPARE
             fi
             red "容器内 resolv.conf 与目标不一致"; return 1
         fi
-        green "DNS 配置已应用，容器内 resolv.conf 与目标文件一致。实际上游解析仍需通过节点流量验证。"
+        green "DNS 配置已应用，容器内 resolv.conf 与目标文件一致。"
+        ui_note 36 "说明" "实际使用的上游 DNS 仍需通过节点流量验证。"
     else
-        yellow "DNS 文件已保存，尚未验证运行；请通过菜单 4 重建运行容器。延期操作已提交，不保留自动备份。"
+        ui_note 33 "待办" "配置已保存，尚未验证运行状态。" \
+                         "请通过菜单 4 重建容器。本次不保留自动备份。"
     fi
 }
 
 # -------------------- 高级功能 --------------------
 show_version() {
-    echo "脚本版本：Xboard-Node manager ${SCRIPT_VERSION}"
+    ui_field "脚本版本" "Xboard-Node ${SCRIPT_VERSION}"
     if command -v docker >/dev/null 2>&1; then
         local image_name
         image_name="$(timeout --kill-after=2s 5s docker inspect --format '{{.Config.Image}}' "$CONTAINER" 2>/dev/null || true)"
-        echo "当前容器镜像：${image_name:-未运行/未创建}"
+        ui_field "容器镜像" "${image_name:-未运行/未创建}"
         timeout --kill-after=2s 5s docker inspect "$CONTAINER" --format '运行容器镜像 ID：{{.Image}}' 2>/dev/null || true
         timeout --kill-after=2s 5s docker image inspect "$IMAGE" --format '本地标签镜像 ID：{{.Id}}' 2>/dev/null || true
     fi
@@ -2653,7 +2740,7 @@ show_version() {
 list_backups() {
     local backup_dir="$PROJECT_DIR/backup"
     check_managed_paths backup || return 1
-    echo "备份目录：$backup_dir"
+    ui_field "备份目录" "$backup_dir"
     if [[ ! -d "$backup_dir" ]]; then
         yellow "尚无备份目录。"
         return 0
@@ -2727,10 +2814,10 @@ _restore_backup() {
     local i
     for ((i=${#candidates[@]}-1; i>=0; i--)); do archives+=("${candidates[i]}"); done
     ((${#archives[@]})) || { yellow "没有找到完整备份包。"; return 1; }
-    echo "可用备份："
+    ui_heading "可用备份"
     local i=1
-    for f in "${archives[@]}"; do printf ' %2d. %s\n' "$i" "$f"; ((i+=1)); done
-    read -r -p "请输入备份编号（输入 0 取消，不能留空）： " choice || return 1
+    for f in "${archives[@]}"; do ui_item "$i" "$f"; ((i+=1)); done
+    read -r -p "  请输入备份编号（输入 0 取消，不能留空）： " choice || return 1
     [[ "$choice" =~ ^[0-9]{1,9}$ ]] || { red "请输入 1 至 9 位数字，输入 0 可取消恢复。"; return 1; }
     choice=$((10#$choice))
     # 返回 2 表示用户主动取消；上层菜单不应再额外 pause。
@@ -2741,7 +2828,7 @@ _restore_backup() {
     local selected_stamp
     selected_stamp="$(stat -c '%d:%i:%s:%y:%z' -- "$archive")" || return 1
     validate_backup_archive "$archive" || return 1
-    read -r -p "恢复将覆盖当前 compose/config/DNS 文件，输入 RESTORE 确认： " confirm || return 1
+    read -r -p "  恢复将覆盖当前 compose/config/DNS 文件，输入 RESTORE 确认： " confirm || return 1
     [[ "$confirm" == "RESTORE" ]] || return 2
     require_docker || return 1
     transaction restore_files "$archive" "$selected_stamp"
@@ -2763,7 +2850,7 @@ restore_files() {
     [[ -z "$(find "$tmp" -type l -print -quit)" ]] || return 1
     validate_config_file "$tmp/config/config.yml" >/dev/null && check_local_cert_refs "$tmp/config/config.yml" || return 1
     ( PROJECT_DIR="$tmp"; check_compose_mounts ) || return 1
-    read -r -p "是否立即重建容器？[y/N]： " answer || { red "输入中断，未恢复备份。"; return 1; }
+    read -r -p "  是否立即重建容器？[y/N]： " answer || { red "输入中断，未恢复备份。"; return 1; }
     case "$answer" in
         ""|[Yy]|[Yy][Ee][Ss]|[Nn]|[Nn][Oo]) ;;
         *) red "输入无效，未恢复备份。"; return 1 ;;
@@ -2810,15 +2897,15 @@ certificate_status_check() {
 
 check_image_update() {
     require_docker || return 1
-    echo "当前镜像标签：$IMAGE"
+    ui_field "镜像标签" "$IMAGE"
     if timeout --kill-after=5s 60s docker manifest inspect "$IMAGE" >/dev/null 2>&1; then
         green "远端镜像清单可访问：$IMAGE"
-        echo "如需拉取并应用最新镜像，请选择本菜单第 2 项。"
+        ui_note 36 "提示" "选择 2 可拉取并应用最新镜像。"
         return 0
     fi
     if timeout --kill-after=5s 60s docker buildx imagetools inspect "$IMAGE" >/dev/null 2>&1; then
         green "远端镜像清单可访问：$IMAGE"
-        echo "如需拉取并应用最新镜像，请选择本菜单第 2 项。"
+        ui_note 36 "提示" "选择 2 可拉取并应用最新镜像。"
         return 0
     fi
     red "无法读取远端镜像清单，请检查网络、镜像仓库访问权限或镜像标签。"
@@ -2829,13 +2916,14 @@ version_upgrade_menu() {
     local choice
     while true; do
         echo
-        blue "========== 版本与升级管理 =========="
+        ui_heading "版本与升级管理"
         show_version
         echo
-        echo "1. 检查远端镜像仓库"
-        echo "2. 升级节点后端"
-        echo "0. 返回高级功能"
-        read -r -p "请选择 [0-2]： " choice || return 1
+        ui_item 1 "检查远端镜像仓库"
+        ui_item 2 "升级节点后端"
+        ui_item 0 "返回高级功能"
+        echo
+        read -r -p "  请选择 [0-2]： " choice || return 1
         case "$choice" in
             1) check_image_update || red "版本检查失败。"; pause ;;
             2) update_image || red "升级失败。"; pause ;;
@@ -2849,12 +2937,13 @@ backup_menu() {
     local rc sub
     while true; do
         echo
-        blue "========== 备份与恢复管理 =========="
-        echo "1. 创建配置与证书备份"
-        echo "2. 查看已有备份"
-        echo "3. 恢复配置与证书备份"
-        echo "0. 返回高级功能"
-        read -r -p "请选择 [0-3]： " sub || return 1
+        ui_heading "备份与恢复管理"
+        ui_item 1 "创建配置与证书备份"
+        ui_item 2 "查看已有备份"
+        ui_item 3 "恢复配置与证书备份"
+        ui_item 0 "返回高级功能"
+        echo
+        read -r -p "  请选择 [0-3]： " sub || return 1
         case "$sub" in
             1) backup_all || red "备份失败。"; pause ;;
             2) list_backups || red "备份列表读取失败。"; pause ;;
@@ -2879,13 +2968,13 @@ advanced_menu() {
     local choice
     while true; do
         echo
-        blue "================ 节点管理高级功能 ================"
-        echo "1. 版本与升级管理"
-        echo "2. 备份与恢复管理"
-        echo "3. 协议 / TLS / 证书状态检查"
-        echo "0. 返回主菜单"
+        ui_heading "高级功能"
+        ui_item 1 "版本与升级管理"
+        ui_item 2 "备份与恢复管理"
+        ui_item 3 "协议 / TLS / 证书状态检查"
+        ui_item 0 "返回主菜单"
         echo
-        read -r -p "请选择 [0-3]： " choice || return 1
+        read -r -p "  请选择 [0-3]： " choice || return 1
         case "$choice" in
             1) version_upgrade_menu || return $? ;;
             2) backup_menu || return $? ;;
@@ -2955,7 +3044,7 @@ logs_node() {
     local id rc=0 interrupted=0
     id="$(managed_container_id)" || return 1
     [[ -n "$id" ]] || { red "未找到当前项目管理的节点容器。"; return 1; }
-    echo "按 Ctrl+C 退出实时日志。"
+    ui_note 36 "日志" "按 Ctrl+C 退出实时日志。"
     # interrupted 每次调用都初始化为 0，由 SIGINT 设置。Compose 对 Ctrl+C
     # 可能返回非 130，因此同时检查信号标志和退出码，其余错误原样返回。
     trap 'interrupted=1' INT
@@ -2973,9 +3062,9 @@ _update_image() {
     check_project || return 1
     require_docker || return 1
     echo
-    yellow "即将拉取最新镜像：$IMAGE"
+    ui_note 33 "升级" "即将拉取最新镜像" "$IMAGE"
     config_state || return 1
-    read -r -p "确认更新？[y/N]: " confirm || return 1
+    read -r -p "  确认更新？[y/N]： " confirm || return 1
     [[ "$confirm" =~ ^[Yy]([Ee][Ss])?$ ]] || return 0
     transaction upgrade_image
 }
@@ -3146,14 +3235,14 @@ show_config() {
     check_project || return 1
     [[ -f "$PROJECT_DIR/config/config.yml" ]] || return 1
     check_managed_paths config/sing_origin.json config/xray_origin.json sing_origin.json || return 1
-    yellow "配置文件包含面板 Token 和可能的 DNS API 凭据。"
-    read -r -p "确认查看明文配置？[y/N]: " confirm || return 1
+    ui_note 33 "注意" "配置中可能含有面板 Token 和 API 密钥。"
+    read -r -p "  确认查看明文配置？[y/N]： " confirm || return 1
     [[ "$confirm" =~ ^[Yy]([Ee][Ss])?$ ]] || return 0
     cat "$PROJECT_DIR/config/config.yml" || return 1
     local file
     for file in "$PROJECT_DIR/config/sing_origin.json" "$PROJECT_DIR/config/xray_origin.json"; do
         if [[ -f "$file" ]]; then
-            echo "========== $(basename "$file") =========="
+            ui_heading "$(basename "$file")"
             cat "$file" || return 1
         fi
     done
@@ -3273,7 +3362,7 @@ _remove_container_only() {
     selected_id="$(managed_container_id)" || return 1
     echo
     yellow "此操作只删除 Docker 容器，不删除配置和项目文件。"
-    read -r -p "确认停止并移除容器？[y/N]: " confirm || return 1
+    read -r -p "  确认停止并移除容器？[y/N]： " confirm || return 1
     [[ "$confirm" =~ ^[Yy]([Ee][Ss])?$ ]] || return 0
     remove_managed_container "$selected_id" || { red "无法确认容器已移除"; return 1; }
     green "容器已移除，项目文件和管理命令保留。"
@@ -3291,11 +3380,12 @@ _full_uninstall() {
     local offline delete_confirm selected_id
     check_uninstall_files || return 1
     echo
-    red "========== 完整卸载 =========="
-    yellow "此操作将移除节点容器；是否删除项目目录将在后续步骤单独确认。"
+    ui_heading "卸载 Xboard-Node" 31 >&2
+    ui_note 33 "移除" "将移除节点容器和 xbnode 管理命令。" \
+                     "是否删除项目目录需单独确认。"
     if ! require_docker; then
         yellow "无法确认容器状态。保留项目目录、节点配置和证书。"
-        read -r -p "仅删除 xbnode 管理命令和管理配置？[y/N]: " offline || return 1
+        read -r -p "  仅删除 xbnode 管理命令和管理配置？[y/N]： " offline || return 1
         [[ "$offline" =~ ^[Yy]([Ee][Ss])?$ ]] || return 2
         check_uninstall_files || return 1
         rm -f -- "$MANAGER_BIN" "$MANAGER_CONFIG" || return 1
@@ -3304,7 +3394,8 @@ _full_uninstall() {
     fi
     echo
     selected_id="$(managed_container_id)" || return 1
-    read -r -p "是否删除整个项目目录 $PROJECT_DIR？[y/N，回车保留目录并卸载容器和管理命令]： " delete_confirm || return 1
+    ui_note 33 "注意" "回车保留目录，仍会移除容器和管理命令。"
+    read -r -p "  是否删除整个项目目录 $PROJECT_DIR？[y/N]： " delete_confirm || return 1
     case "$delete_confirm" in
         ""|[Nn]|[Nn][Oo]|[Yy]|[Yy][Ee][Ss]) ;;
         *) yellow "输入无效，已取消卸载。"; return 2 ;;
@@ -3349,12 +3440,15 @@ uninstall_menu() {
     local choice
     while true; do
         echo
-        blue "========== 卸载选项 =========="
-        echo "1. 停止并移除节点容器（保留项目目录、配置、证书和备份）"
-        echo "2. 卸载 Xboard-Node 管理命令及容器（可选择是否删除项目目录）"
-        echo "0. 返回主菜单"
+        ui_heading "卸载 Xboard-Node"
+        ui_note 36 "保留" "选择 1 会保留项目目录、配置、证书和备份。"
+        ui_note 33 "注意" "选择 2 后，脚本会单独询问是否删除目录。"
         echo
-        read -r -p "请选择 [0-2]： " choice || return 1
+        ui_item 1 "仅停止并移除节点容器"
+        ui_item 2 "卸载管理命令并移除节点容器"
+        ui_item 0 "返回主菜单"
+        echo
+        read -r -p "  请选择 [0-2]： " choice || return 1
         case "$choice" in
             1) remove_container_only || red "运行实例移除失败。"; pause ;;
             2) if full_uninstall; then return 2; else
@@ -3369,49 +3463,34 @@ uninstall_menu() {
 
 # -------------------- 管理菜单 --------------------
 show_menu() {
-    clear 2>/dev/null || true
-    echo
-    blue "=================================================="
-    blue "             Xboard-Node 节点管理工具 ${SCRIPT_VERSION}"
-    blue "=================================================="
-    echo "项目目录：$PROJECT_DIR"
-    echo "配置文件：$PROJECT_DIR/config/config.yml"
-    echo "备份目录：$PROJECT_DIR/backup"
+    if [[ -t 1 && ${TERM:-} != dumb ]]; then clear 2>/dev/null || true; fi
+    ui_text '1;36' "  ──  Xboard-Node 节点管理工具 ${SCRIPT_VERSION}  ──"
+    printf '\n'
+    ui_field "项目目录" "$PROJECT_DIR"
+    ui_field "配置文件" "$PROJECT_DIR/config/config.yml"
+    ui_field "备份目录" "$PROJECT_DIR/backup"
     local cmd
     local -a missing=()
     for cmd in python3 openssl flock cmp tar git docker; do
         command -v "$cmd" >/dev/null 2>&1 || missing+=("$cmd")
     done
-    if ((${#missing[@]})); then yellow "缺少工具：${missing[*]}（部分操作不可用）"; fi
+    if ((${#missing[@]})); then ui_field "缺少工具" "${missing[*]}（部分操作不可用）" 33; fi
     local cfg_rc=0
     config_state >/dev/null 2>&1 || cfg_rc=$?
-    if ((cfg_rc==0)); then green "配置状态：已配置"
-    elif ((cfg_rc==1)); then yellow "配置状态：待初始化"
-    else red "配置状态：异常，请检查 config.yml"; fi
+    if ((cfg_rc==0)); then ui_field "配置状态" "已配置" 32
+    elif ((cfg_rc==1)); then ui_field "配置状态" "待初始化" 33
+    else ui_field "配置状态" "异常，请检查 config.yml" 31 >&2; fi
     local overview
     if overview="$(timeout --kill-after=1s 3s docker container inspect -f '{{.State.Status}}|{{index .Config.Labels "com.docker.compose.project.working_dir"}}|{{index .Config.Labels "com.docker.compose.service"}}' "$CONTAINER" 2>/dev/null)"; then
-        if [[ "$overview" != *"|$PROJECT_DIR|$SERVICE" ]]; then yellow "服务状态：同名容器归属不符"
-        elif [[ "$overview" == running\|* ]]; then green "服务状态：运行中"
-        else yellow "服务状态：${overview%%|*}"; fi
+        if [[ "$overview" != *"|$PROJECT_DIR|$SERVICE" ]]; then ui_field "服务状态" "同名容器归属不符" 33
+        elif [[ "$overview" == running\|* ]]; then ui_field "服务状态" "运行中" 32
+        else ui_field "服务状态" "${overview%%|*}" 33; fi
     elif overview="$(timeout --kill-after=1s 3s docker ps -a --format '{{.Names}}' 2>/dev/null)" && ! grep -Fxq "$CONTAINER" <<<"$overview"; then
-        yellow "服务状态：未运行"
+        ui_field "服务状态" "未运行" 33
     else
-        yellow "服务状态：无法查询 Docker"
+        ui_field "服务状态" "无法查询 Docker" 33
     fi
-    echo
-    echo " 1. 安装 / 初始化节点"
-    echo " 2. 启动节点"
-    echo " 3. 停止节点"
-    echo " 4. 重启节点"
-    echo " 5. 查看运行状态"
-    echo " 6. 查看实时日志"
-    echo " 7. 查看节点配置"
-    echo " 8. 编辑节点配置"
-    echo " 9. 自定义 DNS 解锁 IP"
-    echo "10. 高级功能"
-    echo "11. 卸载 Xboard-Node"
-    echo " 0. 退出"
-    echo
+    ui_main_items "Xboard-Node"
 }
 
 main_menu() {
@@ -3419,7 +3498,7 @@ main_menu() {
     load_manager_config || exit 1
     while true; do
         show_menu
-        read -e -r -p "请输入操作编号 [0-11]： " choice || exit 0
+        read -e -r -p "  请输入操作编号 [0-11]： " choice || exit 0
         case "$choice" in
             1)
                 install_flow menu || red "初始化未完成。"
