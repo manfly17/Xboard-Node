@@ -52,7 +52,7 @@ bash /root/install-deps.sh
 #### 下载并安装
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/manfly17/Xboard-Node/refs/heads/dev/xboard-node-2.3.sh \
+curl -fsSL https://raw.githubusercontent.com/manfly17/Xboard-Node/refs/heads/dev/xboard-node-3.0.sh \
   -o /root/xboard-node.sh &&
 chmod +x /root/xboard-node.sh &&
 ln -sfn /root/xboard-node.sh /usr/local/bin/xbnode &&
