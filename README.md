@@ -54,9 +54,22 @@ bash /root/install-deps.sh
 ```bash
 curl -fsSL https://raw.githubusercontent.com/manfly17/Xboard-Node/refs/heads/dev/xboard-node-3.0.sh \
   -o /root/xboard-node.sh &&
-chmod +x /root/xboard-node.sh &&
-ln -sfn /root/xboard-node.sh /usr/local/bin/xbnode &&
-/root/xboard-node.sh install
+chmod 755 /root/xboard-node.sh &&
+bash /root/xboard-node.sh install
+```
+
+#### 清理旧版软链接（可选）
+
+如果之前创建过 /usr/local/bin/arinode 或 /usr/local/bin/xbnode 软链接，可执行以下命令清理。只删除软链接，不会删除普通文件。
+
+``` bash
+for f in /usr/local/bin/arinode /usr/local/bin/xbnode; do
+  if [ -L "$f" ]; then
+    rm -- "$f" && echo "已删除软链接：$f"
+  else
+    echo "跳过（不是软链接）：$f"
+  fi
+done
 ```
 
 #### 再次运行
