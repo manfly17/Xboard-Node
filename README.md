@@ -10,7 +10,7 @@ bash /root/akdns.sh
 ### 系统清理工具
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/manfly17/Xboard-Node/refs/heads/dev/sys-clean-4.3.sh \
+curl -fsSL https://raw.githubusercontent.com/manfly17/Xboard-Node/refs/heads/dev/sys-clean-4.4.sh \
   -o /root/sys-clean.sh && \
 chmod +x /root/sys-clean.sh && \
 bash /root/sys-clean.sh
@@ -39,7 +39,7 @@ bash /root/sys-clean.sh
 #### 下载并运行
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/manfly17/Xboard-Node/refs/heads/dev/install-deps-2.2.sh \
+curl -fsSL https://raw.githubusercontent.com/manfly17/Xboard-Node/refs/heads/dev/install-deps-2.3.sh \
   -o /root/install-deps.sh &&
 chmod +x /root/install-deps.sh &&
 bash /root/install-deps.sh
