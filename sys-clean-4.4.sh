@@ -203,28 +203,43 @@ docker_cli() {
 }
 
 check_docker() {
-    local context
+    local context listing
     command -v docker >/dev/null && command -v timeout >/dev/null ||
         { err "未检测到 Docker 或 timeout。"; return 1; }
     case "${DOCKER_HOST:-}" in
         ""|unix:///var/run/docker.sock|unix:///run/docker.sock) ;;
         *) err "Docker 指向其他地址，已取消本机操作。"; return 1 ;;
     esac
-    context="$(timeout -k 2 10 docker context show 2>/dev/null)" ||
-        { err "无法核实当前 Docker context。"; return 1; }
+    [[ -z "${DOCKER_CONTEXT:-}" || "$DOCKER_CONTEXT" == default ]] ||
+        { err "指定了其他 Docker context，已取消本机操作。"; return 1; }
+    if ! context="$(timeout -k 2 10 docker context show 2>/dev/null)"; then
+        # 旧版 CLI 没有 context show，仍须从 context ls 确认唯一活动项。
+        listing="$(timeout -k 2 10 docker context ls --format '{{.Name}} {{.Current}}' 2>/dev/null)" ||
+            { err "无法核实当前 Docker context。"; return 1; }
+        context="$(awk '$2=="true" || $2=="*" {print $1}' <<< "$listing")" || return 1
+    fi
     [[ "$context" == default ]] || { err "当前 Docker context 不是本机 default，已取消。"; return 1; }
     docker_cli info >/dev/null 2>&1 || { err "本机 Docker 不可用或未及时响应。"; return 1; }
 }
 
 builder_select() {
-    local result name endpoint
+    local result name endpoint listing
     BUILDER_NAME=""
     if ! docker_cli buildx version >/dev/null 2>&1; then
         [[ -z "${BUILDX_BUILDER:-}" ]] || { err "无法核实指定的 Builder。"; return 1; }
         return 0
     fi
-    result="$(docker_cli buildx inspect --format '{{.Name}} {{range .Nodes}}{{.Endpoint}} {{end}}')" ||
-        { err "无法核实当前 Builder，已保留缓存。"; return 1; }
+    if ! result="$(docker_cli buildx inspect --format '{{.Name}} {{range .Nodes}}{{.Endpoint}} {{end}}' 2>/dev/null)"; then
+        # 部分旧版 Buildx 不支持 --format。只接受一个节点、一个本机端点。
+        listing="$(LC_ALL=C docker_cli buildx inspect)" ||
+            { err "无法核实当前 Builder，已保留缓存。"; return 1; }
+        result="$(awk '
+            $1=="Name:" && name=="" {if(NF!=2) bad=1; name=$2}
+            $1=="Endpoint:" {count++; endpoint=$2; if(NF!=2) bad=1}
+            END {if(name=="" || count!=1 || bad) exit 1; print name, endpoint}
+        ' <<< "$listing")" || { err "无法确认单节点 Builder，已保留缓存。"; return 1; }
+    fi
+    [[ "$result" != *$'\n'* ]] || return 1
     read -r name endpoint <<< "$result" || return 1
     [[ "$name" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] || return 1
     case "$endpoint" in
@@ -236,7 +251,10 @@ builder_select() {
 builder_usage() {
     builder_select || return 1
     if [[ -n "$BUILDER_NAME" ]]; then
-        docker_cli buildx du --builder "$BUILDER_NAME"
+        if docker_cli buildx du --builder "$BUILDER_NAME"; then return 0; fi
+        [[ "$BUILDER_NAME" == default ]] || return 1
+        info "通过 Docker 空间报告核对本机默认构建缓存。"
+        docker_cli system df -v
     else
         info "未检测到 Buildx，通过 Docker 空间报告查看本机默认构建缓存。"
         docker_cli system df -v
@@ -258,6 +276,9 @@ image_state() {
     local images containers
     images="$(docker_cli image ls -a --no-trunc --format '{{.ID}} {{.Repository}} {{.Tag}}')" || return 1
     containers="$(docker_cli ps -a --no-trunc --format '{{.ID}} {{.Image}} {{.State}}')" || return 1
+    # 两次枚举可能只改变行序；保留每一行及重复项，仍严格比较对象和状态。
+    images="$(LC_ALL=C sort <<< "$images")" || return 1
+    containers="$(LC_ALL=C sort <<< "$containers")" || return 1
     printf '%s\n---\n%s\n' "$images" "$containers"
 }
 
@@ -325,19 +346,23 @@ is_arinode_manager_running() {
 # 扫描与占用检查全部完成后才删除，拒绝跨挂载、跟随符号链接及删除刚被替换的文件。
 scan_candidates() {
     local category="$1" days="$2" action="$3"
-    if [[ "$category" == ari ]] && is_arinode_manager_running; then
-        info "AriNode 管理或安装进程正在运行，保留发布目录。"
+    if [[ "$action" == apply && " ${retained_categories:-} " == *" $category "* ]]; then
+        # 预览未完成的类别不参与本轮删除。
         return 0
     fi
-    command -v python3 >/dev/null 2>&1 && command -v fuser >/dev/null 2>&1 || {
-        warn "缺少 python3 或 fuser，无法安全检查 $category，本轮保留。"
+    if [[ "$category" == ari ]] && is_arinode_manager_running; then
+        info "AriNode 管理或安装进程正在运行，保留发布目录。"
+        if [[ "$action" == preview ]]; then retained_categories+=" ari"; fi
+        return 0
+    fi
+    if [[ ! -x "$(type -P python3)" ]]; then
+        warn "本机没有可用的 Python 3，保留本轮需逐项核验的文件。"
         return 1
-    }
+    fi
     python3 -I -S - "$category" "$days" "$action" <<'PYSCAN'
 import os
 import re
 import stat
-import subprocess
 import sys
 import time
 from contextlib import contextmanager
@@ -355,7 +380,7 @@ probe = os.O_PATH | os.O_CLOEXEC | os.O_NOFOLLOW
 rotated = re.compile(r"(?:.+\.log|syslog|messages|wtmp|btmp|faillog)\.(?:old|[0-9]+)(?:\.(?:gz|xz|bz2|zst|lz4))?\Z")
 skip_names = {".X11-unix", ".XIM-unix", ".ICE-unix", ".font-unix", ".X0-lock", ".Test-unix"}
 skip_prefix = ("systemd-private-", "sess_", "arinode-release.", "xboard-apt.", "ssh-", "gpg-", "tmux-")
-dirs, plans, check, busy = {}, [], [], set()
+dirs, plans, candidates, busy = {}, [], {}, set()
 rejected, failed, removed, size = 0, False, 0, 0
 
 def warn(message, path):
@@ -451,8 +476,9 @@ def add(nodes):
     if not nodes:
         return
     plans.append(nodes)
-    check.extend(p for p, st in nodes)
-    if len(check) > 100000:
+    for path, st in nodes:
+        candidates[identity(st)] = path
+    if len(candidates) > 100000:
         raise OSError("单项候选超过 100000，已停止以限制内存占用")
 
 def visit(fd, base, mnt):
@@ -494,20 +520,50 @@ def visit(fd, base, mnt):
                 # 扫描时消失的对象从未被授权删除。
                 continue
 
-def occupied(paths):
-    # fuser 的 1 也可能表示检查失败，出现诊断或超时就停止这一项。
-    proc = subprocess.run(["fuser", "-s", "-I", *paths], stdin=subprocess.DEVNULL,
-                          stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=15)
-    if proc.returncode == 1 and not proc.stderr:
+def check_usage():
+    # 每类只扫描一次进程表，按设备号与 inode 匹配，避免路径别名和特殊字符误判。
+    if not candidates:
         return
-    if proc.returncode != 0 or proc.stderr:
-        raise OSError("fuser 无法可靠检查文件")
-    if len(paths) == 1:
-        busy.add(paths[0])
-    else:
-        middle = len(paths)//2
-        occupied(paths[:middle])
-        occupied(paths[middle:])
+    if not os.path.isdir("/proc/self/fd") or not os.path.isdir("/proc/1"):
+        raise OSError("无法读取系统进程表")
+
+    def mark(key):
+        if key in candidates:
+            busy.add(candidates[key])
+
+    def check_link(link):
+        try:
+            mark(identity(os.stat(link)))
+        except (FileNotFoundError, ProcessLookupError):
+            # 已关闭的描述符、已退出的进程或没有 exe 的内核线程。
+            pass
+
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        base = "/proc/" + pid
+        try:
+            for entry in ("cwd", "root", "exe"):
+                check_link(base + "/" + entry)
+            for fd in os.listdir(base + "/fd"):
+                check_link(base + "/fd/" + fd)
+            # 文件关闭后可能仍被 mmap 使用。只读取映射头，不解析路径。
+            with open(base + "/maps", "rb") as maps:
+                for line in maps:
+                    fields = line.split(None, 5)
+                    if len(fields) < 5:
+                        raise OSError("进程映射信息不完整")
+                    if fields[4] == b"0":
+                        continue
+                    major, minor = fields[3].split(b":")
+                    mark((os.makedev(int(major, 16), int(minor, 16)), int(fields[4])))
+        except ProcessLookupError:
+            continue
+        except FileNotFoundError:
+            # 权限不足或读失败时由上层保留该类别，仅忽略已退出的进程。
+            if os.path.exists(base):
+                raise OSError("无法完整核对进程 " + pid)
+            continue
 
 def verify(path, old, delete=False, tree=False):
     with parent_for(path) as fd:
@@ -537,9 +593,8 @@ try:
             if top.st_uid != 0 or (top.st_mode & 0o022 and not top.st_mode & stat.S_ISVTX):
                 raise OSError("清理根目录权限不安全")
             visit(directory, root, mount(directory))
-    for offset in range(0, len(check), 64):
-        occupied(check[offset:offset+64])
-except (OSError, ValueError, RecursionError, subprocess.TimeoutExpired) as exc:
+    check_usage()
+except (OSError, ValueError, OverflowError, RecursionError) as exc:
     sys.exit("[!] %s扫描或占用检查不完整，取消该项。%s" % (labels[category], ascii(str(exc))))
 
 for plan in plans:
@@ -565,9 +620,25 @@ PYSCAN
 }
 # 只读显示目录中的大文件，不执行删除。
 show_top_files() {
-    local dir="$1" count="${2:-10}"
+    local dir="$1" count="${2:-10}" n row
     [[ -d "$dir" && ! -L "$dir" ]] || return 0
     info "$dir 较大的文件（前 $count 个）"
+    if [[ ! -x "$(type -P python3)" ]]; then
+        # 无 Python 的精简系统沿用 find，只读输出并保留文件名边界。
+        if ! timeout -k 3 90 find "$dir" -xdev -type f -printf '%s\t%p\0' |
+            LC_ALL=C sort -zrn | (
+                n=0
+                while IFS= read -r -d '' row; do
+                    if (( n < count )); then
+                        printf '  %s  %q\n' "$(format_size "${row%%$'\t'*}")" "${row#*$'\t'}"
+                        n=$((n+1))
+                    fi
+                done
+            ); then
+            warn "$dir 扫描超时或不完整。"
+        fi
+        return 0
+    fi
     if ! timeout -k 3 90 python3 -I -S - "$dir" "$count" <<'PYTOP'
 import heapq, os, stat, sys
 root = sys.argv[1]
@@ -671,18 +742,29 @@ GUARD
 }
 
 apt_is_busy() {
-    local path rc msg
-    local -a locks=()
-    command -v fuser >/dev/null || { warn "缺少 fuser，保留 APT 缓存和软件。"; return 0; }
+    local path meta dev inode key keys=""
+    # 按设备号和 inode 匹配内核锁表。锁文件即使空闲也可能长期存在。
     for path in /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/lib/apt/lists/lock /var/cache/apt/archives/lock; do
         [[ ! -L "$path" && ( ! -e "$path" || -f "$path" ) ]] || return 0
-        if [[ -f "$path" ]]; then locks+=("$path"); fi
+        [[ -f "$path" ]] || continue
+        meta="$(stat -c '%d %i' -- "$path")" || return 0
+        read -r dev inode <<< "$meta" || return 0
+        [[ "$dev" =~ ^[0-9]+$ && "$inode" =~ ^[0-9]+$ ]] || return 0
+        # 兼容尚不支持 stat %Hd / %Ld 的系统。
+        printf -v key '%02x:%02x:%s' "$(( (dev >> 8) & 4095 ))" \
+            "$(( (dev & 255) | ((dev >> 12) & 0xffffff00) ))" "$inode" || return 0
+        keys+=" $key"
     done
-    # 真正执行时由 APT 获取自身的锁，绝不删除锁文件。
-    (( ${#locks[@]} )) || return 1
-    if msg="$(timeout -k 2 15 fuser -s -I "${locks[@]}" 2>&1)"; then return 0; else rc=$?; fi
-    (( rc == 1 )) && [[ -z "$msg" ]] && return 1
-    return 0
+    [[ -n "$keys" ]] || return 1
+    [[ -r /proc/locks ]] || return 0
+    # 只有成功读取且未命中才判断为空闲。最终由 apt-get 自行加锁，绝不删除锁文件。
+    local result
+    result="$(LC_ALL=C awk -v keys="$keys" '
+        BEGIN {n=split(keys, a, " "); for(i=1;i<=n;i++) target[a[i]]=1}
+        {for(i=1;i<=NF;i++) if(tolower($i) in target) {busy=1; exit}}
+        END {print busy ? "busy" : "free"}
+    ' /proc/locks)" || return 0
+    [[ "$result" != free ]]
 }
 
 # 只接受删除动作。可选插件不得连带删除其他包，autoremove 不得触及明确保留的组件。
@@ -878,6 +960,11 @@ clean_temp() {
         [[ -d "$dir" ]] || continue
         exclude+=("--exclude-prefix=$dir")
     done
+    # 不能让本机 tmpfiles 规则间接删除未通过预览的文件。
+    if [[ " ${retained_categories:-} " == *" logs "* ]]; then exclude+=(--exclude-prefix=/var/log); fi
+    if [[ " ${retained_categories:-} " == *" crash "* || "${can_scan:-1}" == 0 ]]; then
+        exclude+=(--exclude-prefix=/var/crash)
+    fi
     info "按本机 systemd-tmpfiles 规则清理，其保留期由系统配置决定。"
     if timeout -k 5 300 systemd-tmpfiles --clean "${exclude[@]}"; then
         log "系统临时文件检查完成。"
@@ -890,10 +977,22 @@ clean_temp() {
 deep_cleanup_preview() {
     echo
     echo "========== 深度清理预览（只读估算） =========="
-    scan_candidates logs 3 preview || return 1
-    scan_candidates temp 1 preview || return 1
-    scan_candidates ari 1 preview || return 1
-    scan_candidates crash 3 preview || return 1
+    local category days
+    if [[ "${can_scan:-1}" == 0 || ! -x "$(type -P python3)" ]]; then
+        retained_categories=" logs temp ari crash"
+        warn "本机没有可用的 Python 3，保留轮转日志、临时文件、AriNode 发布目录及崩溃报告，其余项目继续。"
+    else
+        for category in logs temp ari crash; do
+            case "$category" in logs|crash) days=3 ;; *) days=1 ;; esac
+            if ! scan_candidates "$category" "$days" preview; then
+                retained_categories+=" $category"
+                preview_failed=1
+            fi
+        done
+        if [[ "${preview_failed:-0}" == 1 ]]; then
+            warn "本轮只处理通过检查的项目，未完成预览的类别将保留。"
+        fi
+    fi
     echo
     printf "APT 下载缓存（可清理）：约 %s\n" "$(format_size "$(get_path_size_bytes /var/cache/apt/archives)")"
     printf "APT 软件索引（保留）：约 %s\n" "$(format_size "$(get_path_size_bytes /var/lib/apt/lists)")"
@@ -905,7 +1004,7 @@ deep_cleanup_preview() {
     echo
     echo "深度模式还会单独询问是否执行 APT 无用依赖清理、是否卸载 Docker 可选插件。"
     echo "GCC/G++、内核头文件只检查提示，不自动卸载。"
-    echo "预览是当前估算。执行时重新检查，systemd-tmpfiles 按系统规则另行处理。"
+    echo "预览为当前估算。执行前会再次检查，跳过未通过核验的类别。"
 }
 
 system_cleanup_execute() {
@@ -918,13 +1017,20 @@ system_cleanup_execute() {
 
     clean_apt || failed=1
     clean_journal "$days" || failed=1
-    clean_temp || failed=1
-    if [[ "$mode" == deep ]]; then
-        scan_candidates logs 3 apply || failed=1
-        scan_candidates temp 1 apply || failed=1
-        scan_candidates ari 1 apply || failed=1
+    if [[ "$mode" != deep || ( "$can_scan" == 1 && " $retained_categories " != *" temp "* ) ]]; then
+        clean_temp || failed=1
     fi
-    scan_candidates crash "$days" apply || failed=1
+    if (( can_scan )); then
+        if [[ "$mode" == deep ]]; then
+            scan_candidates logs 3 apply || failed=1
+            scan_candidates temp 1 apply || failed=1
+            scan_candidates ari 1 apply || failed=1
+        fi
+        scan_candidates crash "$days" apply || failed=1
+    elif [[ "$mode" == safe || "$scheduled" == 1 ]]; then
+        warn "本机没有可用的 Python 3，保留需逐项核验的文件。"
+    fi
+    if (( preview_failed )); then failed=1; fi
     if [[ "$mode" == deep ]]; then
         if [[ "$scheduled" == 1 ]]; then
             info "定时深度清理跳过 autoremove 和 Docker 可选插件卸载。"
@@ -978,13 +1084,19 @@ system_cleanup_execute() {
         warn "系统清理有操作失败或因无法确认安全条件而跳过，请检查前面的提示。"
         return 1
     fi
-    log "系统清理任务完成。"
+    if (( can_scan )); then
+        log "系统清理任务完成。"
+    else
+        log "可执行的清理项目已完成，无法逐项核验的文件已保留。"
+    fi
 }
 
 system_cleanup() {
     local mode="$1"
     local scheduled="${2:-0}"
-    local days
+    # 预览和执行共用本轮保留列表，返回菜单后自动清空。
+    local days retained_categories="" preview_failed=0 can_scan=1
+    [[ -x "$(type -P python3)" ]] || can_scan=0
 
     if [[ "$mode" == "safe" ]]; then
         days=7
@@ -1044,7 +1156,7 @@ system_cleanup() {
     if [[ "$scheduled" == "1" ]]; then
         info "当前为 systemd 定时任务，按已保存的计划自动执行，不等待交互确认。"
     elif [[ "$mode" == "deep" ]]; then
-        deep_cleanup_preview || { warn "预览不完整，已取消深度清理。"; return 1; }
+        deep_cleanup_preview || return 1
         echo
         if ! confirm "确认执行以上深度清理？"; then
             warn "已取消。"
@@ -1065,7 +1177,7 @@ docker_stopped_container_list() {
     local rows row id status
     REVIEWED_CONTAINERS=()
     rows="$(docker_cli ps -a --no-trunc --filter status=created --filter status=exited \
-        --filter status=dead --format '{{.ID}}\t{{.State}}\t{{.Names}}\t{{.Image}}')" || return 1
+        --filter status=dead --format $'{{.ID}}\t{{.State}}\t{{.Names}}\t{{.Image}}')" || return 1
     printf 'CONTAINER ID\tSTATE\tNAME\tIMAGE\n'
     while IFS= read -r row; do
         [[ -n "$row" ]] || continue
@@ -1115,15 +1227,21 @@ docker_all_images() {
 
 docker_network_list() {
     local ids id row full name driver scope used ingress config
+    local details='{{.Name}} {{.Driver}} {{.Scope}} {{with .Containers}}{{len .}}{{else}}0{{end}} {{.Ingress}} {{.ConfigOnly}}'
     REVIEWED_NETWORKS=()
     info "本机未连接容器的自定义网络（保留内置、集群和纯配置网络）"
     ids="$(docker_cli network ls -q --no-trunc --filter type=custom)" || return 1
     while IFS= read -r id; do
         [[ -n "$id" ]] || continue
         [[ "$id" =~ ^[a-zA-Z0-9]{12,64}$ ]] || return 1
-        row="$(docker_cli network inspect --format '{{.Id}} {{.Name}} {{.Driver}} {{.Scope}} {{len .Containers}} {{.Ingress}} {{.ConfigOnly}}' "$id")" || return 1
+        # 兼容网络检查模板中的 Id / ID 两种拼写。必须与预览中的完整 ID 相同。
+        if ! row="$(docker_cli network inspect --format "{{.Id}} $details" "$id" 2>/dev/null)" ||
+                [[ "$row" != "$id "* ]]; then
+            row="$(docker_cli network inspect --format "{{.ID}} $details" "$id")" || return 1
+        fi
         read -r full name driver scope used ingress config <<< "$row" || return 1
-        [[ "$full" == "$id" && "$used" =~ ^[0-9]+$ && -n "$config" ]] || return 1
+        [[ "$full" == "$id" && "$used" =~ ^[0-9]+$ && "$ingress" =~ ^(true|false)$ &&
+           "$config" =~ ^(true|false)$ && "$row" != *$'\n'* ]] || return 1
         case "$name" in bridge|none|host|ingress|docker_gwbridge) continue ;; esac
         if [[ "$scope" == local && "$used" == 0 && "$ingress" == false && "$config" == false ]]; then
             printf '%s  %s  %s\n' "$id" "$name" "$driver"
@@ -1387,7 +1505,7 @@ docker_comprehensive_preview() {
     if (( inspect_incomplete == 1 )); then
         warn "无法完整检查所有容器的镜像引用；为避免误报，跳过未使用镜像清单。实际清理仍由 Docker 自身判断。"
         preview_failed=1
-    elif ! image_list_output="$(docker_cli image ls --no-trunc --format '{{.ID}}{{"\t"}}{{.Repository}}:{{.Tag}}' 2>/dev/null)"; then
+    elif ! image_list_output="$(docker_cli image ls --no-trunc --format $'{{.ID}}\t{{.Repository}}:{{.Tag}}' 2>/dev/null)"; then
         warn "无法读取 Docker 镜像列表，跳过未使用镜像预览。"
         preview_failed=1
     else
@@ -2593,13 +2711,10 @@ run_scheduled_profile() {
             safe) system_cleanup safe 1 || status=$? ;;
             deep) system_cleanup deep 1 || status=$? ;;
             docker) docker_scheduled_cleanup || status=$? ;;
-            safe-docker)
-                system_cleanup safe 1 || status=$?
-                if (( status == 0 )); then docker_scheduled_cleanup || status=$?; fi
-                ;;
-            deep-docker)
-                system_cleanup deep 1 || status=$?
-                if (( status == 0 )); then docker_scheduled_cleanup || status=$?; fi
+            safe-docker|deep-docker)
+                # 两项独立执行，各自复核安全条件，保留任一失败状态。
+                system_cleanup "${profile%-docker}" 1 || status=$?
+                docker_scheduled_cleanup || status=$?
                 ;;
             *) err "定时任务清理类型无效：$profile"; status=2 ;;
         esac
@@ -2661,7 +2776,7 @@ usage() {
   -h, --help            显示帮助
   -V, --version         显示版本
   所有交互确认仅接受 y 或 yes，其余输入和直接回车均取消。
-  文件清理需要 python3 和 fuser（psmisc），无法确认占用状态时保留。
+  通过 /proc 核对占用。缺少 Python 3 时保留需逐项核验的文件，其他清理继续。
   --safe               直接执行安全清理（需要交互确认）
   --deep               直接执行深度清理（需要交互确认）
   --scheduled PROFILE  供 systemd 定时任务调用，不进行交互确认
