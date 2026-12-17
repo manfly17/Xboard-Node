@@ -1,220 +1,113 @@
 # Xboard 双内核协议兼容性说明
 
-**适用对象：** `xbnode`、`AriNode` 管理脚本  
-**内核：** Sing-box、Xray
+适用于 **Xboard-Node（xbnode）与 AriNode（ari-node）管理脚本 3.0 修正版**，使用 Xboard 普通节点接口 UniProxy v1。核对日期为 2026-12-18。
 
-本文档区分三个层次：
-
-1. **协议支持**：对应后端是否注册并实现该协议入站。
-2. **内核支持**：指定 Sing-box / Xray 内核是否实际支持该协议。
-3. **传输支持**：指定协议与内核组合是否支持对应传输方式。
-
-> 说明：管理脚本中的协议白名单、自动切核规则与后端的实际入站实现必须同时满足。仅有配置构建函数，不代表协议已经注册；仅有内核能力，也不代表后端已接入。
-
-## 状态图例
-
-| 标识 | 含义 |
-|:---:|---|
-| ✓ | 后端及管理脚本支持 |
-| ✗ | 不支持，或管理脚本明确拒绝 |
-| → | 管理脚本按规则自动切换内核 |
-| 条件支持 | 只有满足表格注明的条件才可使用 |
-| 未单独校验 | 脚本没有独立的传输白名单；须以对应后端构建器及运行结果为准 |
-
----
-
-## 一、协议支持总览
-
-### 1.1 常规代理协议
-
-| 代理协议 | xbnode / Sing-box | xbnode / Xray | AriNode / Sing-box | AriNode / Xray |
-|---|:---:|:---:|:---:|:---:|
-| VMess | ✓ | ✓ | ✓ | ✓ |
-| VLESS | ✓ | ✓ | ✓ | ✓ |
-| Trojan | ✓ | ✓ | ✓ | ✓ |
-| Shadowsocks（原生入站） | ✓ | ✓ | ✓ | ✓ |
-| SOCKS | ✓ | ✗ | ✗ | ✗ |
-| HTTP Proxy | ✓ | ✗ | ✗ | ✗ |
-| NaiveProxy | ✓ | ✗ | ✗ | ✗ |
-
-### 1.2 特殊代理协议
-
-| 代理协议 | xbnode / Sing-box | xbnode / Xray | AriNode / Sing-box | AriNode / Xray |
-|---|:---:|:---:|:---:|:---:|
-| Hysteria 1 | ✓ | ✗ | ✓ | ✗ |
-| Hysteria 2 | ✓ | ✓ | ✓ | ✗ |
-| TUIC v5 | ✓ | ✗ | ✓ | ✗ |
-| AnyTLS | ✓ | ✗ | ✓ | ✗ |
-| Mieru | ✓ | ✗ | ✓ | ✗ |
-
-**注意：**
-
-- Xboard-Node 的协议标识使用 `hysteria`，通过 `version` 区分 Hysteria 1 / 2；不要把 `hysteria2` 当作独立协议行重复统计。
-- xbnode 的 Xray 入站注册了 `hysteria`，但证书判断及实际配置要求版本为 HY2；HY1 不应分配给 Xray。
-- AriNode 的 Xray 入站范围为 VMess、VLESS、Trojan、Shadowsocks；Hysteria、TUIC、AnyTLS、Mieru 均应使用 Sing-box。
-- AriNode 不提供 NaiveProxy、SOCKS、HTTP Proxy 入站。
-- Shadowsocks 插件模式不等同于原生 Shadowsocks 入站。两套脚本对插件配置有额外限制；本表的 ✓ 仅表示原生入站，不代表任意 SIP003 插件组合均可用。
-
----
-
-## 二、传输方式兼容性
-
-传输方式必须与代理协议、实际运行内核一起判断。下表中 TCP、WS、gRPC 等缩写分别表示 TCP、WebSocket、gRPC。
-
-### 2.1 AriNode：脚本明确校验的组合
-
-AriNode 2.3 管理脚本对下列组合设置了明确的传输白名单：
-
-| 协议 | Sing-box | Xray |
+| 管理命令 | 脚本 | 本文对照的后端源码 |
 |---|---|---|
-| VMess | TCP、WS、gRPC、HTTPUpgrade、HTTP/H2 | TCP、WS、gRPC、HTTPUpgrade、XHTTP、SplitHTTP |
-| VLESS | TCP、WS、gRPC、HTTPUpgrade、HTTP/H2 | TCP、WS、gRPC、HTTPUpgrade、XHTTP、SplitHTTP |
-| Trojan | TCP、WS、gRPC、HTTPUpgrade、HTTP/H2 | TCP、WS、gRPC |
+| `xbnode` | `xboard-node-3.0.sh` | Xboard-Node 1.13 |
+| `ari-node` | `AriNode-3.0.sh` | AriNode 20261129-db9e9fe9 |
 
-**AriNode 的 XHTTP / SplitHTTP 规则：**
+> **选核速查**　TUIC v5、AnyTLS、Mieru 和 HY1 选择 Sing-box。HY2 在 xbnode 中可选两种内核，在 AriNode 中选择 Sing-box。两套 3.0 向导配置 REALITY 时均使用 VLESS。需要 Trojan + XHTTP 时使用 xbnode 的 Xray。
 
-| 场景 | 处理结果 |
+## 一、入站协议与内核
+
+✓ 表示在下述限制内，管理脚本允许该入站，且所核对的后端有对应处理路径。— 表示该组合不在当前管理脚本的支持范围。表中列出的是**实际运行内核**。自动切换规则见第二节。
+
+| 协议 | xbnode Sing-box | xbnode Xray | AriNode Sing-box | AriNode Xray | 普通 TLS 证书 |
+|---|:---:|:---:|:---:|:---:|---|
+| VMess | ✓ | ✓ | ✓ | ✓ | `tls=1` 时需要 |
+| VLESS | ✓ | ✓ | ✓ | ✓ | `tls=1` 时需要，REALITY 见第三节 |
+| Trojan | ✓ | ✓ | ✓ | ✓ | 需要，建议显式设置 `tls=1` |
+| Shadowsocks 原生入站 | ✓ | ✓ | ✓ | ✓ | 无需 |
+| Hysteria 1（HY1） | ✓ | — | ✓ | — | 需要 |
+| Hysteria 2（HY2） | ✓ | ✓ | ✓ | — | 需要 |
+| TUIC v5 | ✓ | — | ✓ | — | 需要 |
+| AnyTLS | ✓ | — | ✓ | — | 需要 |
+| Mieru | ✓ | — | ✓ | — | 无需 |
+| SOCKS | ✓ | — | — | — | 仅支持不启用普通 TLS |
+| HTTP Proxy | ✓ | — | — | — | `tls=1` 时需要 |
+| NaiveProxy | ✓ | — | — | — | `tls=1` 时需要 |
+
+- **协议名称**　建议面板统一返回小写正式名称。xbnode 要求 `protocol` 匹配注册名，例如 `shadowsocks`、`hysteria`、`naive`。AriNode 可在识别时转换 `ss`、`hy2`、`hysteria2`、`v2ray` 等别名。别名不能代替版本字段。
+- **Hysteria**　请使用 `protocol=hysteria`，用整数 `version=1` 或 `version=2` 区分版本。HY1 建议两端均配置有效带宽。AriNode 向导强制要求 `up_mbps` 和 `down_mbps` 为正整数，xbnode 向导没有同等的正值检查。xbnode 的 Xray 仅处理 HY2，其构建器未写入 Sing-box 分支使用的 `obfs` 参数。面板启用混淆时应单独验证。
+- **TUIC**　按 v5 配置，建议明确返回整数 `version=5`。向导容忍版本缺省或 0，拒绝 v4。
+- **Shadowsocks**　两个向导均拒绝启用插件或提供有效的非空插件参数。SS2022 需要 `server_key`。Xboard-Node 的 Xray 构建器注明，SS2022 多用户应选 BLAKE3 AES 系列，ChaCha20 变体仅适用于单用户。
+- **Mieru**　使用自身的 `transport` 选择 TCP 或 UDP。独立 HTTP Proxy 入站与下表中的 HTTP/H2 传输也应分开理解。
+
+## 二、传输与自动选核
+
+下表列出 3.0 向导接受的 `network` 值。建议统一使用小写。未写该字段时，常规组合按 TCP 判断。
+
+| 管理脚本与协议 | Sing-box 直接处理 | Xray 直接处理 |
+|---|---|---|
+| xbnode · VMess、VLESS、Trojan | `tcp`、`ws`、`grpc`、`httpupgrade`、`http`、`h2` | 左列全部，另含 `xhttp`、`splithttp` |
+| AriNode · VMess、VLESS | `tcp`、`ws`、`grpc`、`httpupgrade`、`http`、`h2` | `tcp`、`ws`、`grpc`、`httpupgrade`、`xhttp`、`splithttp` |
+| AriNode · Trojan | `tcp`、`ws`、`grpc`、`httpupgrade`、`http`、`h2` | `tcp`、`ws`、`grpc` |
+
+**XHTTP / SplitHTTP 的处理**
+
+| 场景 | 3.0 的实际选择 |
 |---|---|
-| VMess / VLESS + XHTTP / SplitHTTP，当前为未命名 Sing-box Core | → 自动选择 Xray |
-| VMess / VLESS + XHTTP / SplitHTTP，节点显式指定 `CoreName` | ✗ 拦截，不自动回退 |
-| Trojan + XHTTP / SplitHTTP | ✗ 拦截 |
-| Xray Trojan + HTTPUpgrade / HTTP/H2 | ✗ 拦截；仅 TCP、WS、gRPC 在脚本白名单内 |
+| xbnode 的 VMess、VLESS、Trojan | 统一选用 Xray。若同批节点最终使用不同内核，向导按节点生成独立实例 |
+| AriNode 的 VMess、VLESS，选择未命名的 Sing-box | 自动转到 Xray |
+| AriNode 的 VMess、VLESS，`CoreName` 指向 Sing-box | 拒绝自动切换，须改选 Xray |
+| AriNode 的 VMess、VLESS，已选择 Xray | 直接使用 Xray，正确指向 Xray 的命名内核也可使用 |
+| AriNode 的 Trojan | 两种内核均拒绝 XHTTP / SplitHTTP |
 
-> AriNode 的自动切换不是 Sing-box 原生支持 XHTTP，而是 Selector 在特定条件下改用 Xray。显式命名的 Sing-box Core 不适用该自动回退。
+xbnode 对这三个协议共用一套按内核区分的传输白名单。AriNode 还会对 Xray 的 Trojan 单独收窄范围。自动切换只适用于列明的场景，例如先选 Xray 再添加 TUIC 时，不能依赖脚本自动改用 Sing-box。
 
-### 2.2 xbnode：XHTTP 自动切核规则
+## 三、TLS、REALITY 与证书
 
-xbnode 2.3 管理脚本明确实现以下选择逻辑：
+### 3.1 面板字段
 
-| 协议 | TCP / WS / gRPC 等常规传输 | XHTTP / SplitHTTP |
-|---|---|---|
-| VMess | 按所选内核及 Xboard-Node 构建器处理 | → 自动选择 Xray |
-| VLESS | 按所选内核及 Xboard-Node 构建器处理 | → 自动选择 Xray |
-| Trojan | 按所选内核及 Xboard-Node 构建器处理 | → 自动选择 Xray |
+常规节点接口使用顶层整数 `tls`。请勿用 `security` 或嵌套的名称字段代替这个开关。
 
-**重要边界：** xbnode 脚本中的 `select_kernel()` 对 XHTTP / SplitHTTP 执行自动切换，但没有像 AriNode 一样对每一种常规传输组合设置完整的逐协议白名单。因此，本节不把未在脚本中逐项校验的传输组合表述为“已由管理脚本独立验证”。实际能否生成及运行，仍须以 Xboard-Node 1.13 对应内核的构建器和实机结果为准。
-
----
-
-## 三、特殊协议与承载方式
-
-| 协议 | xbnode | AriNode | 关键约束 |
+| 协议 | `tls=0` | `tls=1` | `tls=2` |
 |---|---|---|---|
-| Hysteria 1 | Sing-box | Sing-box | QUIC / UDP；须明确 `version=1`，并提供有效上行、下行带宽参数 |
-| Hysteria 2 | Sing-box、Xray | Sing-box | QUIC / UDP；xbnode 的 Xray 仅按 HY2 处理 |
-| TUIC v5 | Sing-box | Sing-box | QUIC / UDP；仅 TUIC v5 |
-| AnyTLS | Sing-box | Sing-box | 使用 TLS；需要有效证书配置 |
-| Mieru | Sing-box | Sing-box | 支持 TCP / UDP；不应套用 VMess/VLESS/Trojan 的传输选项 |
-| NaiveProxy | Sing-box | 不支持 | AriNode 无对应入站 |
-| SOCKS | Sing-box | 不支持 | AriNode 无对应入站 |
-| HTTP Proxy | Sing-box | 不支持 | AriNode 无对应入站 |
+| VMess | 不使用普通 TLS | 需要证书 | 两套向导均拒绝 |
+| VLESS | 不使用普通 TLS | 需要证书 | 两套向导均按 REALITY 校验，无需普通证书 |
+| Trojan | xbnode 仍要求证书，AriNode 拒绝 | 需要证书 | 两套向导均拒绝 |
 
----
+**两套 3.0 向导均只允许 VLESS 使用 REALITY。** 这是管理脚本对当前面板组合的限制。不能据此推断所有版本的独立内核都只支持这一种组合。XHTTP 是传输方式，切换到 Xray 后仍需通过上述 TLS 校验。
 
-## 四、TLS 与 REALITY
+HY1、HY2、TUIC 和 AnyTLS 自身需要 TLS。即使普通节点响应没有单列 `tls=1`，也要准备可用证书。
 
-TLS 和 REALITY 是安全配置，不是代理协议，也不是传输方式。是否需要普通 TLS 证书，必须结合协议、内核及面板下发的 `tls` / `security` 参数判断。
+### 3.2 VLESS REALITY 的差异
 
-### 4.1 普通 TLS 与证书
+- 两端都应提供有效的 `tls_settings.server_name` 和 `private_key`。缺少必要参数时向导会停止，普通证书不能填补缺失的 REALITY 参数。
+- AriNode 要求明确提供 `tls_settings.server_port`。短 ID 使用字符串，可为空，非空时使用不超过 16 位的偶数长度十六进制。
+- xbnode 可接受字符串或非空列表形式的 `short_id`。使用 Xray 时，未指定 `dest` 默认使用 `server_name` 的 443 端口。目标采用其他端口时须明确填写含端口的 `dest`。
+- 顶层 `server_port` 是本机节点的监听端口，`tls_settings.server_port` 是 REALITY 握手目标端口。两者用途不同。
 
-| 项目 | xbnode | AriNode |
+### 3.3 证书来源和域名
+
+1. 先判断是否需要普通证书，再检查面板 `cert_config`。xbnode 在需要证书时优先采用有效面板配置，遇到不支持的模式会报错。AriNode 收到 `cert_mode=auto` 时继续检查本地证书配置。
+2. 向导优先读取当前节点的 SNI，再参考这个节点返回的有效域名。公开 Xboard 源码的 Hysteria 分支还会返回 `host`，TUIC 分支主要提供 `server_name` 和 `tls_settings`。如果 TUIC 显示“必填”，应核对该节点的 TLS 名称，或手动填写客户端实际校验的域名。空回车可原地重填。
+3. 本地向导提供 HTTP-01、DNS-01、已有证书和受条件限制的自签方式。HTTP-01 要求公网 TCP 80 可达。通配符证书应使用 DNS-01，向导可选 Cloudflare 或 AliDNS。VMess 请使用客户端信任的证书，两套向导均拒绝为它新建自签证书。
+4. 使用已有证书时核对私钥、有效期及名称覆盖范围。更换域名后重新核验实际加载的证书。未取得校验名称时，脚本无法单独证明该证书可被客户端接受。
+5. 自定义 DNS 用于节点解析，DNS-01 用于证明域名控制权。新装默认启用自定义 DNS，默认地址为 `1.1.1.1`。修改该地址不会替面板填写 SNI，也不会为 DNS-01 提供授权。
+
+## 四、同机使用相同端口号
+
+向导重新生成配置时，会比较本轮节点的监听地址、TCP/UDP 及顶层 `server_port`。以下示例假设各节点使用相同监听地址。
+
+| 节点组合 | 预检结果 | 原因 |
 |---|---|---|
-| 普通 TLS | 支持，按协议及后端字段判断 | 支持，按协议及后端字段判断 |
-| 面板证书配置 | 校验 `cert_config` 模式、域名及必要字段 | 校验面板证书模式、路径及必要字段 |
-| 本地证书 | 按需申请或导入 | 按需申请或导入 |
-| HTTP-01 / DNS-01 | 按后端支持的证书配置执行 | 按后端支持的证书配置执行 |
-| 自签名证书 | 受协议、客户端校验及面板配置限制 | 受协议、客户端校验及面板配置限制 |
-| 证书与私钥匹配检查 | 支持 | 支持 |
-| 域名 / SNI 校验 | 支持 | 支持 |
+| VLESS TCP 8443 与 TUIC 8443 | 通过 | 前者监听 TCP，后者监听 UDP |
+| Shadowsocks 8443 与 TUIC 8443 | 冲突 | 原生 Shadowsocks 同时监听 TCP 和 UDP，二者都要用 UDP 8443 |
+| HY2 8443 与 TUIC 8443 | 冲突 | 二者都要用 UDP 8443 |
+| Trojan TCP 8443 与 VLESS TCP 8443 | 冲突 | 二者都要用 TCP 8443 |
 
-### 4.2 REALITY 支持边界
+冲突时请在 Xboard 修改其中一个节点的**服务端口**，并核对防火墙、端口映射及客户端订阅。预检仅覆盖本轮获取的节点配置。保留原配置安装时不会强制重查全部节点，其他进程占用、端口跳跃和面板后续变更仍需检查实际监听状态。
 
-| 脚本 | 内核 | REALITY 支持范围 |
-|---|---|---|
-| xbnode | Sing-box | VLESS、Trojan |
-| xbnode | Xray | VMess、VLESS、Trojan |
-| AriNode | Sing-box / Xray | 按后端及管理脚本的协议、内核校验执行；须提供完整 REALITY 参数 |
+## 五、核对依据和验证范围
 
-REALITY 不需要普通 TLS 证书。参数不完整或协议/内核组合不符合校验规则时，管理脚本应停止配置，而不是继续申请普通证书来掩盖错误。
-
-### 4.3 证书处理原则
-
-1. REALITY 不申请普通 TLS 证书。
-2. 未启用 TLS 的协议，不应被错误要求申请普通证书。
-3. 启用普通 TLS 的协议必须具有可用证书配置。
-4. 证书域名必须覆盖实际 SNI；通配符证书也必须符合域名匹配规则。
-5. 面板证书配置优先级、字段名称及文件路径按对应后端实现校验，不能把两套后端的字段名混用。
-6. 更换节点域名后，不得继续加载与新域名不匹配的旧证书。
-7. Shadowsocks 原生入站不因普通 TLS 规则而自动要求证书；插件模式另行校验。
-
----
-
-## 五、两套脚本的主要差异
-
-| 对比项目 | xbnode | AriNode |
-|---|---|---|
-| 管理脚本版本 | 2.3 | 2.3 |
-| 前端 | Xboard | Xboard |
-| 后端 | Xboard-Node 1.13 | AriNode |
-| 双内核 | Sing-box / Xray | Sing-box / Xray |
-| NaiveProxy | Sing-box | 不支持 |
-| SOCKS | Sing-box | 不支持 |
-| HTTP Proxy | Sing-box | 不支持 |
-| Hysteria 1 | Sing-box | Sing-box |
-| Hysteria 2 | Sing-box、Xray | Sing-box |
-| TUIC v5 | Sing-box | Sing-box |
-| AnyTLS | Sing-box | Sing-box |
-| Mieru | Sing-box | Sing-box |
-| VMess / VLESS + XHTTP | 自动选择 Xray | 未命名 Sing-box Core 才自动回退 Xray |
-| Trojan + XHTTP | 自动选择 Xray | 明确拦截 |
-| 常规传输白名单 | 由后端构建器处理；脚本未对所有组合建立同等粒度的白名单 | 脚本对 VMess、VLESS、Trojan 设置逐项白名单 |
-
----
-
-## 六、兼容性校验原则
-
-### 6.1 协议识别
-
-- 正确识别面板下发的协议名称。
-- 对 `ss`、`hy2`、`hysteria2` 等别名进行有边界的归一化。
-- 不得把未注册的协议误识别为已支持协议。
-- Hysteria 必须正确读取版本字段，避免客户端与服务端分别按不同默认版本运行。
-
-### 6.2 内核选择
-
-- 根据协议、传输方式、节点 Core 配置及后端注册情况选择内核。
-- 自动切换必须有明确条件和提示。
-- 用户显式指定的命名 Core 不得被静默替换。
-- 不支持的组合必须在写入配置前明确报错。
-
-### 6.3 传输方式
-
-- 必须同时校验协议和传输方式。
-- 不得仅凭某内核支持某种传输方式，就推断所有协议都支持。
-- 对脚本没有独立白名单的组合，应明确标记为由后端构建器处理，不应宣称已经完成脚本级逐项验证。
-
-### 6.4 证书管理
-
-- 依据协议、内核及 TLS / REALITY 参数判断证书需求。
-- 校验面板证书配置的真实字段名、域名、路径、有效期及证书私钥匹配关系。
-- 不得加载与当前节点域名不匹配的旧证书。
-
-### 6.5 配置安全
-
-- 配置生成前完成协议、内核、传输及安全参数校验。
-- 不支持的配置不得静默跳过或降级。
-- 配置失败不得破坏原有可用配置。
-
----
-
-## 七、常见误解
-
-| 容易误解为 | 实际情况 |
+| 核对项 | 源码位置 |
 |---|---|
-| Xboard 前端注册了某协议，后端就一定支持 | 前端注册不等于后端实现 |
-| 后端有配置构建函数，协议就一定可用 | 构建函数存在不等于已在实际协议注册表中启用 |
-| Sing-box 支持的协议，Xray 也支持 | 两种内核的协议范围不同 |
-| 某内核支持某种传输方式，所有协议都能用 | 传输方式必须与具体协议组合校验 |
-| 自动切换内核等于原内核原生支持 | 自动切换只是改变实际执行内核 |
-| 两套脚本的相同菜单代表底层能力相同 | 菜单统一不代表后端协议实现相同 |
-| 本文档列出的是所有理论能力 | 本文档只列出当前源码及管理脚本可确认的支持范围 |
+| xbnode 的协议、切核、传输与证书 | `xboard-node-3.0.sh` 第 1800–1819、2002–2123、2383–2445 行 |
+| AriNode 的协议、命名内核、传输与证书 | `AriNode-3.0.sh` 第 642–653、663–839、960–984 行 |
+| Xboard-Node 1.13 | `internal/kernel/singbox/` 和 `internal/kernel/xray/` 下的 `Protocols()`、`config.go`，以及 `internal/service/service.go` |
+| AriNode 20261129-db9e9fe9 | `api/panel/node.go`、`core/selector.go`、`core/sing/node.go`、`core/xray/inbound.go` |
+| Xboard 普通节点字段示例 | [ServerService.php 中的 Hysteria 和 TUIC 返回字段](https://github.com/cedar2025/Xboard/blob/master/app/Services/ServerService.php#L1545-L1599) |
+
+本文核对了脚本判断逻辑与后端构建路径。表中未承诺所有客户端、传输参数、在线签发续期和真实连接均已实测。AriNode 安装时获取最新正式版，xbnode 使用 `latest` 镜像。部署时应确认实际后端版本，升级后重新核验关键组合。
