@@ -58,20 +58,6 @@ chmod 755 /root/xboard-node.sh &&
 bash /root/xboard-node.sh install
 ```
 
-#### 清理旧版软链接（可选）
-
-如果之前创建过 /usr/local/bin/arinode 或 /usr/local/bin/xbnode 软链接，可执行以下命令清理。只删除软链接，不会删除普通文件。
-
-``` bash
-for f in /usr/local/bin/arinode /usr/local/bin/xbnode; do
-  if [ -L "$f" ]; then
-    rm -- "$f" && echo "已删除软链接：$f"
-  else
-    echo "跳过（不是软链接）：$f"
-  fi
-done
-```
-
 #### 再次运行
 
 安装完成后，可直接使用以下命令启动管理菜单：
