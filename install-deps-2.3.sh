@@ -761,7 +761,9 @@ docker_source_file_has_active_binary_entry() {
                         types ~ /(^|[[:space:]])deb([[:space:]]|$)/ &&
                         uris ~ /(^|[[:space:]])https?:\/\/download\.docker\.com\/linux\/[^[:space:]]*([[:space:]]|$)/) {
                         found = 1
+                        if (unsafe) blocked=1
                     }
+                    unsafe=0
                     types = ""
                     uris = ""
                     enabled = "yes"
@@ -785,9 +787,11 @@ docker_source_file_has_active_binary_entry() {
                     }
                     if (field == "types") types = types " " value
                     else if (field == "uris") uris = uris " " value
-                    else if (field == "enabled") enabled = tolower(value)
+                    else if (field == "enabled" && value != "") enabled = tolower(value)
+                    else if (field ~ /^(trusted|allow-insecure|allow-weak)$/ &&
+                             tolower(value) ~ /^(yes|on|true|1)$/) unsafe=1
                 }
-                END { finish_stanza(); exit !found }
+                END { finish_stanza(); if(blocked) exit 3; exit !found }
             ' "$file"
             ;;
         *)
@@ -799,29 +803,36 @@ docker_source_file_has_active_binary_entry() {
                     if (line ~ /^[[:space:]]*deb([[:space:]]|\[)/ &&
                         line ~ /(^|[[:space:]])https?:\/\/download\.docker\.com\/linux\/[^[:space:]]*([[:space:]]|$)/) {
                         found = 1
+                        if (tolower(line) ~ /(^|[[:space:]\[])(trusted|allow-insecure|allow-weak)[[:space:]]*=[[:space:]]*(yes|on|true|1)([][:space:]]|$)/) blocked=1
                     }
                 }
-                END { exit !found }
+                END { if(blocked) exit 3; exit !found }
             ' "$file"
             ;;
     esac
 }
 
 find_docker_repository_file() {
-    local file
+    local file rc selected=""
 
     for file in /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
         [[ -e "$file" || -L "$file" ]] || continue
         [[ -f "$file" && -r "$file" ]] || { err "APT 配置不可读取：$file"; return 2; }
         if docker_source_file_has_active_binary_entry "$file"; then
-            printf '%s\n' "$file"
-            return 0
-        elif (( $? != 1 )); then
-            err "解析 APT 源失败：$file"
+            (validate_root_apt_file "$file") || return 2
+            if [[ -z "$selected" ]]; then selected="$file"; fi
+        else
+            rc=$?
+            case "$rc" in
+                1) continue ;;
+                3) err "启用的 Docker 源允许绕过认证，拒绝使用：$file" ;;
+                *) err "解析 APT 源失败：$file" ;;
+            esac
             return 2
         fi
     done
-    return 1
+    [[ -n "$selected" ]] || return 1
+    printf '%s\n' "$selected"
 }
 
 normalize_docker_source() {
@@ -932,9 +943,6 @@ configure_docker_repository() {
     elif found="$(find_docker_repository_file)"; then
         use_external=1
         validate_root_apt_file "$found"
-        if grep -Eiq '(^|[[:space:]\[])(trusted|allow-insecure|allow-weak)[[:space:]]*[:=][[:space:]]*(yes|on|true|1)([][:space:]]|$)' "$found"; then
-            die "已有源允许绕过认证，拒绝使用：$found"
-        fi
         info "保留系统已有的 Docker 仓库配置及其签名策略：$found"
         if [[ -z "$APT_TEMP_DIR" ]]; then
             # 现有仓库由管理员管理，不另写与它无关的密钥和列表。
@@ -1198,6 +1206,10 @@ else
 
     else
 
+        compose_rc=$?
+        if (( compose_rc >= 124 )); then
+            die "Docker Compose 版本检查超时、被中断或无法执行（退出码 $compose_rc），已停止补装。"
+        fi
         warn "未检测到 Docker Compose V2。"
         if pkg_installed docker-compose-plugin || pkg_installed docker-compose-v2; then
             die "已安装 Compose 插件但无法调用，请检查现有 CLI、插件路径和权限。"
