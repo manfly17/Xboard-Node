@@ -20,6 +20,7 @@ bash /root/sys-clean.sh
 
 ```bash
 curl -fsSL [https://raw.githubusercontent.com/manfly17/Xboard-Node/refs/heads/dev/fix-time.sh](https://raw.githubusercontent.com/manfly17/Xboard-Node/refs/heads/dev/fix-time.sh) -o /root/fix-time.sh && sed -i 's/\r$//' /root/fix-time.sh && chmod +x /root/fix-time.sh && bash /root/fix-time.sh Asia/Shanghai
+```
 
 # Xboard-Node
 
