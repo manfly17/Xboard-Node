@@ -16,6 +16,16 @@ chmod +x /root/sys-clean.sh && \
 bash /root/sys-clean.sh
 ```
 
+### 时间校对工具
+
+```bash
+curl -fsSL [https://raw.githubusercontent.com/manfly17/Xboard-Node/refs/heads/dev/fix-time.sh](https://raw.githubusercontent.com/manfly17/Xboard-Node/refs/heads/dev/fix-time.sh) \
+  -o /root/fix-time.sh && \
+sed -i 's/\r$//' /root/fix-time.sh && \
+chmod +x /root/fix-time.sh && \
+bash /root/fix-time.sh Asia/Shanghai
+```
+
 # Xboard-Node
 
 [Xboard](https://github.com/cedar2025/Xboard) 的节点后端，支持 `sing-box` / `xray-core` 双核心。
