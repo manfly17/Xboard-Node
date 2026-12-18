@@ -30,6 +30,20 @@ bash -n /root/fix-time.sh && \
 bash /root/fix-time.sh
 ```
 
+| 功能 | 命令 |
+| :--- | :--- |
+| 打开菜单 | `bash /root/fix-time.sh` |
+| 永久自动校时 | `bash /root/fix-time.sh --install` |
+| 取消自动校时 | `bash /root/fix-time.sh --remove` |
+| 免确认取消 | `bash /root/fix-time.sh --remove --yes` |
+| 立即校准一次 | `bash /root/fix-time.sh --once` |
+| 查看校时状态 | `bash /root/fix-time.sh --status` |
+| 检查系统环境 | `bash /root/fix-time.sh --check` |
+| 测试 HTTPS 时间来源 | `bash /root/fix-time.sh --test-https` |
+| 查看版本号 | `bash /root/fix-time.sh --version` |
+| 查看帮助 | `bash /root/fix-time.sh --help` |
+| 指定上海时区 | `bash /root/fix-time.sh Asia/Shanghai` |
+
 # Xboard-Node
 
 [Xboard](https://github.com/cedar2025/Xboard) 的节点后端，支持 `sing-box` / `xray-core` 双核心。
