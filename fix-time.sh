@@ -39,10 +39,10 @@ if (( EUID != 0 )); then
     exit 1
 fi
 
-# ------------------------------------------------
+# ================================================================
 # 自动选择 Python 解释器
-# 检测命令必须保持纯 ASCII，兼容 Python 3.6。
-# ------------------------------------------------
+# 启动检查保持纯 ASCII，兼容 Python 3.6。
+# ================================================================
 
 PYTHON_BIN=""
 
@@ -68,11 +68,10 @@ if [[ -z "$PYTHON_BIN" ]]; then
     exit 1
 fi
 
-# ------------------------------------------------
-# 通过文件描述符 3 传递源码。
-# -c 启动参数全部使用 ASCII。
+# ================================================================
+# 文件描述符 3 用于传递 UTF-8 源码。
 # 保留标准输入供交互式菜单使用。
-# ------------------------------------------------
+# ================================================================
 
 exec "$PYTHON_BIN" -I -B -c '
 import os
@@ -101,7 +100,6 @@ import tempfile
 import subprocess
 
 from pathlib import Path
-from datetime import datetime
 from contextlib import contextmanager
 from email.utils import parsedate_to_datetime
 
@@ -122,9 +120,6 @@ def utf8_output(fd):
 
 sys.stdout = utf8_output(1)
 sys.stderr = utf8_output(2)
-
-# 外部命令使用英文环境，避免不同系统语言影响状态解析。
-# Python 中文输出已经独立设置为 UTF-8。
 
 os.environ["PATH"] = "/usr/sbin:/usr/bin:/sbin:/bin"
 os.environ["LC_ALL"] = "C"
@@ -204,31 +199,19 @@ TIME_SOURCES = (
     ("Baidu", "https://www.baidu.com/"),
 )
 
-# 没有其他时间服务时，是否尝试安装 chrony。
 AUTO_INSTALL_CHRONY = True
 
-# HTTPS 成功检查后间隔 12 小时。
 HTTP_INTERVAL = 43200
-
-# 单次 HTTPS 请求超时。
 HTTP_TIMEOUT = 8
 
-# 单个时间来源最大响应耗时。
 MAX_SOURCE_RTT = 5.0
-
-# 不同 HTTPS 时间来源允许的最大差异。
 MAX_SOURCE_DIFF = 3.0
 
-# 后台自动调整的最大幅度。
 MAX_AUTO_CHANGE = 300
-
-# 小于 2 秒的偏差不主动修改系统时间。
 MIN_CHANGE = 2.0
 
-# 首次等待 NTP 同步时间。
 NTP_WAIT = 30
 
-# 最大受管文件大小。
 MAX_FILE_SIZE = 2 * 1024 * 1024
 
 IS_WORKER = sys.argv[1:] == ["--tick"]
@@ -337,14 +320,12 @@ def line():
 def title(text):
     out()
     line()
-
     out("  {}{}{}{}".format(
         BOLD,
         CYAN,
         text,
         RESET,
     ))
-
     line()
 
 
@@ -371,8 +352,6 @@ def field(label, value, shade=""):
 
 
 def read_input(prompt):
-    # 不使用 input(中文提示)，避免旧 Python 的终端编码限制。
-
     sys.stdout.write(prompt)
     sys.stdout.flush()
 
@@ -435,20 +414,17 @@ def format_time(epoch=None):
 
 
 def zone_label(zone):
-    if zone == "Asia/Shanghai":
+    if zone == DEFAULT_ZONE:
         return "Asia/Shanghai（北京时间）"
 
     return zone
 
 
 # ================================================================
-# 外部命令执行
+# 外部命令
 # ================================================================
 
 def run(*args, check=True, timeout=40, env=None):
-    # 使用二进制输出并手动解码。
-    # 不使用 Python 3.7 才支持的 text=True。
-
     try:
         result = subprocess.run(
             list(args),
@@ -557,7 +533,7 @@ def systemd_version():
 
 # ================================================================
 # systemd 服务状态
-# 兼容 systemd 219，不使用 --value。
+# 兼容 systemd 219
 # ================================================================
 
 def unit_info(unit):
@@ -633,16 +609,17 @@ def unit_active(unit):
     )
 
 
-def unit_enabled(unit):
-    data = unit_info(unit)
+def startup_state(unit, data=None):
+    if data is None:
+        data = unit_info(unit)
 
     if data["LoadState"] != "loaded":
-        return False
+        return ""
 
-    status = data.get("UnitFileState", "")
+    value = data.get("UnitFileState", "")
 
-    if status:
-        return status == "enabled"
+    if value:
+        return value
 
     result = systemctl(
         "is-enabled",
@@ -651,7 +628,11 @@ def unit_enabled(unit):
         timeout=10,
     )
 
-    return result.stdout.strip() == "enabled"
+    return result.stdout.strip()
+
+
+def unit_enabled(unit):
+    return startup_state(unit) == "enabled"
 
 
 def snapshot_unit(unit):
@@ -673,17 +654,7 @@ def snapshot_unit(unit):
         )
 
     activity = data.get("ActiveState", "")
-    startup = data.get("UnitFileState", "")
-
-    if not startup:
-        result = systemctl(
-            "is-enabled",
-            unit,
-            check=False,
-            timeout=10,
-        )
-
-        startup = result.stdout.strip()
+    startup = startup_state(unit, data)
 
     if activity not in (
         "active",
@@ -727,7 +698,14 @@ def restore_unit(unit, previous):
             "需要恢复的服务不存在：{}".format(unit)
         )
 
-    if unit_enabled(unit) != previous["enabled"]:
+    current_startup = startup_state(unit)
+
+    if current_startup not in ("enabled", "disabled"):
+        raise AppError(
+            "{} 的开机启动状态异常。".format(unit)
+        )
+
+    if (current_startup == "enabled") != previous["enabled"]:
         systemctl(
             "enable" if previous["enabled"] else "disable",
             unit,
@@ -779,8 +757,6 @@ def timedate_status():
 
 
 def get_timezone():
-    # 优先读取 /etc/localtime 的实际目标。
-
     try:
         path = os.path.realpath("/etc/localtime")
 
@@ -789,8 +765,6 @@ def get_timezone():
 
     except OSError:
         pass
-
-    # 兼容 CentOS 7 / systemd 219。
 
     output = timedate_status()
 
@@ -914,7 +888,7 @@ def show_header():
 
 
 # ================================================================
-# 文件安全检查
+# 文件及路径安全检查
 # ================================================================
 
 def exists(path):
@@ -998,6 +972,7 @@ def check_file(path):
 
 def read_file(path):
     check_file(path)
+
     return path.read_bytes()
 
 
@@ -1014,24 +989,26 @@ def sync_directory(path):
 
 
 def restore_context(path):
-    # CentOS / RHEL 系列 SELinux 文件标签。
-
     if not shutil.which("restorecon"):
         return
 
-    result = run(
-        "restorecon",
-        str(path),
-        check=False,
-        timeout=10,
-    )
-
-    if result.returncode != 0:
-        warn(
-            "SELinux 文件标签检查未完成：{}".format(
-                path
-            )
+    try:
+        result = run(
+            "restorecon",
+            str(path),
+            check=False,
+            timeout=10,
         )
+
+        if result.returncode != 0:
+            warn(
+                "SELinux 文件标签检查未完成：{}".format(
+                    path
+                )
+            )
+
+    except AppError as exc:
+        warn(str(exc))
 
 
 def write_file(path, data, mode=0o600):
@@ -1106,7 +1083,7 @@ def encode_json(data):
 
 
 # ================================================================
-# 并发锁
+# 并发执行保护
 # ================================================================
 
 @contextmanager
@@ -1153,81 +1130,8 @@ def operation_lock():
 
 
 # ================================================================
-# 已有配置识别
+# 配置管理记录
 # ================================================================
-
-LEGACY_SERVICE = """[Unit]
-Description=HTTPS Date Backup Time Synchronization
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=oneshot
-ExecStart=/usr/local/sbin/fix-time-http-sync
-"""
-
-LEGACY_TIMER = """[Unit]
-Description=HTTPS Date Backup Time Synchronization Timer
-
-[Timer]
-OnBootSec=2min
-OnUnitActiveSec=15min
-AccuracySec=30s
-Unit=fix-time-http.service
-
-[Install]
-WantedBy=timers.target
-"""
-
-
-def normalize_text(data):
-    if isinstance(data, bytes):
-        data = data.decode("utf-8-sig")
-
-    return "\n".join(
-        row.strip()
-        for row in data.splitlines()
-        if row.strip()
-    )
-
-
-def is_legacy_helper(data):
-    try:
-        text = data.decode(
-            "utf-8-sig"
-        ).replace("\r\n", "\n")
-
-    except UnicodeError:
-        return False
-
-    signatures = (
-        'STATE_DIR="/var/lib/fix-time-http"',
-        'LAST_SUCCESS="$STATE_DIR/last-success"',
-        "chronyc tracking",
-        "chronyc sources",
-        "43200",
-        "get_epoch()",
-        "https://www.cloudflare.com/",
-        "https://www.google.com/",
-        "https://www.baidu.com/",
-        "epoch=$(get_epoch)",
-        'date -u -s "@$epoch"',
-        'date +%s > "$LAST_SUCCESS"',
-    )
-
-    return (
-        text.lstrip().startswith("#!/usr/bin/env bash")
-        and text.rstrip().endswith("exit 0")
-        and all(item in text for item in signatures)
-    )
-
-
-def is_timestamp(data):
-    return re.fullmatch(
-        rb"[0-9]{1,12}\s*",
-        data,
-    ) is not None
-
 
 def read_manifest():
     if not exists(MANIFEST):
@@ -1244,7 +1148,9 @@ def read_manifest():
         )
 
     if not isinstance(data, dict):
-        raise AppError("配置管理记录格式异常。")
+        raise AppError(
+            "配置管理记录格式异常。"
+        )
 
     if data.get("owner") != OWNER:
         raise AppError(
@@ -1254,28 +1160,38 @@ def read_manifest():
     files = data.get("files")
 
     if not isinstance(files, dict):
-        raise AppError("配置管理记录缺少文件清单。")
+        raise AppError(
+            "配置管理记录缺少文件清单。"
+        )
 
     if set(files) != {
         str(path) for path in PROGRAM_FILES
     }:
-        raise AppError("配置文件清单异常。")
+        raise AppError(
+            "配置文件清单异常。"
+        )
 
     for value in files.values():
         if (
             not isinstance(value, str)
             or not re.fullmatch(r"[a-f0-9]{64}", value)
         ):
-            raise AppError("配置文件摘要异常。")
+            raise AppError(
+                "配置文件摘要异常。"
+            )
 
     record = data.get("chrony")
 
     if record is not None:
         if not isinstance(record, dict):
-            raise AppError("chrony 管理记录异常。")
+            raise AppError(
+                "chrony 管理记录异常。"
+            )
 
         if record.get("unit") not in CHRONY_UNITS:
-            raise AppError("chrony 服务名称异常。")
+            raise AppError(
+                "chrony 服务名称异常。"
+            )
 
         for key in ("before", "applied"):
             state = record.get(key)
@@ -1305,100 +1221,46 @@ def inspect_installation():
 
     manifest = read_manifest()
 
-    present = [
-        path
-        for path in PROGRAM_FILES
-        if exists(path)
-    ]
+    # 无管理记录且目标文件不存在：正常全新安装。
 
-    if manifest is not None:
-        for path in present:
-            data = read_file(path)
+    if manifest is None:
+        conflicts = [
+            str(path)
+            for path in PROGRAM_FILES + (LAST_SUCCESS,)
+            if exists(path)
+        ]
 
-            expected = manifest["files"][str(path)]
-
-            if digest(data) != expected:
-                raise AppError(
-                    "文件已被外部修改，已保留：{}".format(
-                        path
-                    )
+        if conflicts:
+            raise AppError(
+                "缺少有效的管理记录，已保留同名文件：{}".format(
+                    "、".join(conflicts)
                 )
+            )
 
-        if exists(LAST_SUCCESS):
-            raw = read_file(LAST_SUCCESS)
-
-            if not is_timestamp(raw):
-                try:
-                    record = json.loads(
-                        raw.decode("utf-8")
-                    )
-
-                except (UnicodeError, ValueError):
-                    raise AppError(
-                        "校时状态文件无法识别。"
-                    )
-
-                if (
-                    not isinstance(record, dict)
-                    or record.get("owner") != OWNER
-                ):
-                    raise AppError(
-                        "校时状态文件归属异常。"
-                    )
-
-        return "managed", manifest
-
-    if not present and not exists(LAST_SUCCESS):
         return "empty", None
 
-    if exists(HELPER):
-        if not is_legacy_helper(read_file(HELPER)):
+    # 已安装：根据管理记录验证文件归属。
+    # 缺失文件允许通过安装流程重新生成。
+
+    for path in PROGRAM_FILES:
+        if not exists(path):
+            continue
+
+        content = read_file(path)
+
+        expected = manifest["files"][str(path)]
+
+        if digest(content) != expected:
             raise AppError(
-                "无法确认辅助程序归属，已保留：{}".format(
-                    HELPER
+                "文件已被外部修改，已保留：{}".format(
+                    path
                 )
             )
-
-    for path, expected in (
-        (SERVICE, LEGACY_SERVICE),
-        (TIMER, LEGACY_TIMER),
-    ):
-        if exists(path):
-            try:
-                matched = (
-                    normalize_text(read_file(path))
-                    == normalize_text(expected)
-                )
-
-            except UnicodeError:
-                matched = False
-
-            if not matched:
-                raise AppError(
-                    "发现自定义同名配置，已保留：{}".format(
-                        path
-                    )
-                )
 
     if exists(LAST_SUCCESS):
-        if not is_timestamp(read_file(LAST_SUCCESS)):
-            raise AppError(
-                "无法确认已有状态文件的归属。"
-            )
+        read_success_record()
 
-    if exists(HELPER) and not (
-        exists(SERVICE) or exists(TIMER)
-    ):
-        raise AppError(
-            "仅发现独立辅助程序，无法确认归属。"
-        )
-
-    if not present and exists(LAST_SUCCESS):
-        raise AppError(
-            "仅发现独立状态记录，无法确认归属。"
-        )
-
-    return "legacy", None
+    return "managed", manifest
 
 
 def verify_systemd_files():
@@ -1431,8 +1293,6 @@ def verify_systemd_files():
                 )
             )
 
-        # 老版 systemd 额外检查常见覆盖配置目录。
-
         for directory in (
             "/etc/systemd/system",
             "/run/systemd/system",
@@ -1455,17 +1315,15 @@ def verify_systemd_files():
         if load == "loaded" and not exists(path):
             raise AppError(
                 "{} 已加载但文件缺失，"
-                "请先执行 systemctl daemon-reload。".format(
+                "请先执行 systemctl daemon-reload 后重试。".format(
                     path.name
                 )
             )
 
 
 # ================================================================
-# 配置事务和异常恢复
-#
-# 原始配置只保存在本次运行内存中。
-# 不生成任何实体备份文件。
+# 配置事务及异常恢复
+# 原始内容仅暂存于当前进程内存中。
 # ================================================================
 
 class Transaction:
@@ -1519,7 +1377,7 @@ class Transaction:
         if unit not in self.units:
             self.units[unit] = snapshot_unit(unit)
 
-    def write(self, path, data, mode):
+    def verify_original(self, path):
         if path not in self.files:
             raise AppError(
                 "文件未纳入事务管理：{}".format(
@@ -1529,30 +1387,53 @@ class Transaction:
 
         previous = self.files[path]
 
+        if previous is None:
+            if exists(path):
+                raise AppError(
+                    "操作期间出现同名文件：{}".format(
+                        path
+                    )
+                )
+            return
+
+        if not exists(path):
+            raise AppError(
+                "操作期间文件已被删除：{}".format(
+                    path
+                )
+            )
+
+        old_data, old_mode = previous
+
+        current = check_file(path)
+
+        if (
+            read_file(path) != old_data
+            or stat.S_IMODE(current.st_mode) != old_mode
+        ):
+            raise AppError(
+                "操作期间文件已发生变化：{}".format(
+                    path
+                )
+            )
+
+    def write(self, path, data, mode):
+        self.verify_original(path)
+
+        previous = self.files[path]
+
         if previous is not None:
             old_data, old_mode = previous
 
             if old_data == data and old_mode == mode:
-                if (
-                    exists(path)
-                    and read_file(path) == data
-                    and stat.S_IMODE(
-                        path.lstat().st_mode
-                    ) == mode
-                ):
-                    return False
+                return False
 
         self.changed.add(path)
 
         return write_file(path, data, mode)
 
     def remove(self, path):
-        if path not in self.files:
-            raise AppError(
-                "文件未纳入事务管理：{}".format(
-                    path
-                )
-            )
+        self.verify_original(path)
 
         if exists(path):
             self.changed.add(path)
@@ -1596,10 +1477,14 @@ class Transaction:
             systemctl("stop", SERVICE_NAME)
 
         if unit_active(TIMER_NAME):
-            raise AppError("后台定时器仍在运行。")
+            raise AppError(
+                "后台定时器仍在运行。"
+            )
 
         if unit_active(SERVICE_NAME):
-            raise AppError("后台校时程序仍在运行。")
+            raise AppError(
+                "后台校时程序仍在运行。"
+            )
 
     def commit(self):
         self.committed = True
@@ -1643,7 +1528,10 @@ class Transaction:
                 if unit_exists(SERVICE_NAME):
                     systemctl("stop", SERVICE_NAME)
 
-            attempt("停止后台任务", stop_current)
+            attempt(
+                "停止后台任务",
+                stop_current,
+            )
 
         for path in ALL_FILES:
             if path not in self.changed:
@@ -1776,8 +1664,7 @@ def ntp_service_running():
 
 
 # ================================================================
-# NTP 同步判断
-# 兼容老版本 chrony 和 systemd。
+# NTP 同步状态检测
 # ================================================================
 
 def chrony_synced():
@@ -1851,9 +1738,9 @@ def chrony_synced():
 
 
 def ntp_state():
-    # True  = 系统已经报告同步。
-    # False = 系统明确报告未同步。
-    # None  = 无法可靠判断。
+    # True  = 已确认同步
+    # False = 已确认未同步
+    # None  = 无法可靠判断
 
     if chrony_synced():
         return True
@@ -1870,9 +1757,6 @@ def ntp_state():
 
         if match:
             return match.group(1).lower() == "yes"
-
-    # 新版 systemd 的补充检测。
-    # 不使用 --value，以兼容更多发行版。
 
     if shutil.which("timedatectl"):
         try:
@@ -1998,8 +1882,6 @@ def try_install_chrony():
         return False
 
     info("正在尝试安装 chrony…")
-
-    # 不在软件包安装过程中强制杀死 dpkg / rpm。
 
     result = run(
         *command,
@@ -2133,6 +2015,11 @@ def configure_chrony():
             "applied": applied,
         }
 
+        if read_manifest() != manifest:
+            raise AppError(
+                "管理记录在操作期间发生变化。"
+            )
+
         write_file(
             MANIFEST,
             encode_json(updated),
@@ -2211,8 +2098,7 @@ def restore_chrony(tx, manifest):
 
 
 # ================================================================
-# HTTPS 时间来源
-# 使用 curl，兼容 CentOS 7 自带的较老版本。
+# HTTPS 多源时间获取
 # ================================================================
 
 def request_time(name, url):
@@ -2239,6 +2125,7 @@ def request_time(name, url):
     )
 
     finish = time.monotonic()
+
     duration = finish - start
 
     if result.returncode != 0:
@@ -2249,12 +2136,11 @@ def request_time(name, url):
         )
 
     if duration > MAX_SOURCE_RTT:
-        raise ValueError("响应耗时过长")
+        raise ValueError(
+            "响应耗时过长"
+        )
 
     raw = result.stdout.replace("\r\n", "\n")
-
-    # 只解析最终 HTTP 响应，
-    # 避免误用代理 CONNECT 或临时响应头。
 
     blocks = [
         block.strip()
@@ -2263,7 +2149,9 @@ def request_time(name, url):
     ]
 
     if not blocks:
-        raise ValueError("未获得有效 HTTP 响应")
+        raise ValueError(
+            "未获得有效 HTTP 响应"
+        )
 
     rows = blocks[-1].splitlines()
 
@@ -2273,12 +2161,16 @@ def request_time(name, url):
     )
 
     if not match:
-        raise ValueError("HTTP 状态码无效")
+        raise ValueError(
+            "HTTP 状态码无效"
+        )
 
     status = int(match.group(1))
 
     if not 200 <= status < 400:
-        raise ValueError("HTTP {}".format(status))
+        raise ValueError(
+            "HTTP {}".format(status)
+        )
 
     headers = {}
 
@@ -2295,17 +2187,23 @@ def request_time(name, url):
     ages = headers.get("age", [])
 
     if len(dates) != 1:
-        raise ValueError("时间响应头缺失或重复")
+        raise ValueError(
+            "时间响应头缺失或重复"
+        )
 
     if len(ages) > 1:
-        raise ValueError("缓存响应头异常")
+        raise ValueError(
+            "缓存响应头异常"
+        )
 
     if ages:
         if (
             not re.fullmatch(r"[0-9]{1,12}", ages[0])
             or int(ages[0]) > 1
         ):
-            raise ValueError("响应可能来自过期缓存")
+            raise ValueError(
+                "响应可能来自过期缓存"
+            )
 
     value = dates[0]
 
@@ -2314,18 +2212,26 @@ def request_time(name, url):
         r"[0-9]{4} [0-9]{2}:[0-9]{2}:[0-9]{2} GMT",
         value,
     ):
-        raise ValueError("时间格式异常")
+        raise ValueError(
+            "时间格式异常"
+        )
 
     parsed = parsedate_to_datetime(value)
 
     if parsed is None or parsed.tzinfo is None:
-        raise ValueError("参考时间缺少时区")
+        raise ValueError(
+            "参考时间缺少时区"
+        )
 
     if not 2020 <= parsed.year <= 2100:
-        raise ValueError("参考时间超出允许范围")
+        raise ValueError(
+            "参考时间超出允许范围"
+        )
 
     if parsed.utcoffset().total_seconds() != 0:
-        raise ValueError("参考时间不是 UTC")
+        raise ValueError(
+            "参考时间不是 UTC"
+        )
 
     estimate = (
         parsed.timestamp()
@@ -2503,69 +2409,70 @@ def read_success_record():
 
     raw = read_file(LAST_SUCCESS)
 
-    if is_timestamp(raw):
-        return None
-
     try:
-        data = json.loads(raw.decode("utf-8"))
+        data = json.loads(
+            raw.decode("utf-8")
+        )
 
-        if not isinstance(data, dict):
-            return None
+    except (UnicodeError, ValueError):
+        raise AppError(
+            "校时状态文件无法解析，已保留原文件。"
+        )
 
-        if data.get("owner") != OWNER:
-            return None
-
-        wall = data.get("wall")
-        mono = data.get("monotonic")
-
-        if type(wall) not in (float, int):
-            return None
-
-        if type(mono) not in (float, int):
-            return None
-
-        if not 0 < wall < 4200000000:
-            return None
-
-        if not 0 <= mono < 10 ** 12:
-            return None
-
-        if not math.isfinite(wall):
-            return None
-
-        if not math.isfinite(mono):
-            return None
-
-        return data
-
-    except (
-        UnicodeError,
-        ValueError,
-        TypeError,
-        OverflowError,
+    if (
+        not isinstance(data, dict)
+        or data.get("owner") != OWNER
     ):
+        raise AppError(
+            "校时状态文件归属异常，已保留原文件。"
+        )
+
+    wall = data.get("wall")
+    mono = data.get("monotonic")
+
+    if type(wall) not in (float, int):
         return None
 
+    if type(mono) not in (float, int):
+        return None
 
-def interval_remaining():
-    data = read_success_record()
+    if not 0 < wall < 4200000000:
+        return None
 
-    if not data:
+    if not 0 <= mono < 10 ** 12:
+        return None
+
+    if not math.isfinite(wall):
+        return None
+
+    if not math.isfinite(mono):
+        return None
+
+    return data
+
+
+def interval_remaining(record=None):
+    if record is None:
+        record = read_success_record()
+
+    if not record:
         return 0
 
     current_boot = get_boot_id()
 
     if (
         current_boot
-        and current_boot == data.get("boot_id")
+        and current_boot == record.get("boot_id")
     ):
         elapsed = (
-            time.monotonic() - data["monotonic"]
+            time.monotonic()
+            - record["monotonic"]
         )
 
     else:
         elapsed = (
-            time.time() - data["wall"]
+            time.time()
+            - record["wall"]
         )
 
     if elapsed < 0 or elapsed >= HTTP_INTERVAL:
@@ -2594,8 +2501,7 @@ def record_success():
 # ================================================================
 
 def apply_time(reference, automatic=False, confirmed=False):
-    # 在获取 HTTPS 时间期间，NTP 可能已经恢复。
-    # 写入系统时间前再次确认。
+    # 写入前再次确认 NTP，避免覆盖已经恢复的同步时间。
 
     state = ntp_state()
 
@@ -2618,7 +2524,6 @@ def apply_time(reference, automatic=False, confirmed=False):
         )
 
     target = reference_now(reference)
-
     difference = target - time.time()
 
     if abs(difference) < MIN_CHANGE:
@@ -2627,6 +2532,7 @@ def apply_time(reference, automatic=False, confirmed=False):
                 abs(difference)
             )
         )
+
         return "accurate"
 
     if abs(difference) > MAX_AUTO_CHANGE:
@@ -2654,9 +2560,6 @@ def apply_time(reference, automatic=False, confirmed=False):
             )
 
         else:
-            # 部分 Python 构建没有 clock_settime。
-            # 使用 GNU date 作为兼容备用方式。
-
             run(
                 "date",
                 "-u",
@@ -2697,7 +2600,9 @@ def automatic_sync():
     state = ntp_state()
 
     if state is True:
-        success("NTP 已同步，跳过 HTTPS 备用校时。")
+        success(
+            "NTP 已同步，跳过 HTTPS 备用校时。"
+        )
         return "ntp"
 
     if state is None:
@@ -2745,7 +2650,7 @@ def automatic_sync():
 
 
 # ================================================================
-# 生成后台程序及 systemd 服务
+# 生成后台程序及 systemd 配置
 # ================================================================
 
 def desired_files():
@@ -2795,7 +2700,6 @@ def desired_files():
         )
 
     else:
-        # 兼容 CentOS 7 / systemd 219。
         protection = "ProtectSystem=full\n"
 
     service = """# {owner}
@@ -2867,19 +2771,21 @@ def cleanup_directory():
         return
 
     try:
+        check_directory(STATE_DIR)
+
         STATE_DIR.rmdir()
 
-    except OSError:
+    except (OSError, AppError):
         warn(
             "状态目录中包含其他文件或无法删除，已保留目录。"
         )
 
 
 # ================================================================
-# 安装独立 HTTPS 后台任务
+# 安装或更新后台任务
 # ================================================================
 
-def install_background(kind, manifest):
+def install_background(manifest):
     files = desired_files()
 
     with transaction() as tx:
@@ -2895,17 +2801,12 @@ def install_background(kind, manifest):
 
         tx.snapshot_timer()
 
-        if kind == "legacy":
-            info("正在更新已有校时配置…")
+        _, current_manifest = inspect_installation()
 
-            tx.stop_background()
-
-            new_kind, _ = inspect_installation()
-
-            if new_kind != "legacy":
-                raise AppError(
-                    "已有配置在操作期间发生变化。"
-                )
+        if current_manifest != manifest:
+            raise AppError(
+                "配置在操作期间发生变化，已停止写入。"
+            )
 
         tx.snapshot_files()
 
@@ -2924,14 +2825,6 @@ def install_background(kind, manifest):
 
             if tx.write(path, content, mode):
                 updated = True
-
-        if (
-            exists(LAST_SUCCESS)
-            and is_timestamp(
-                read_file(LAST_SUCCESS)
-            )
-        ):
-            tx.remove(LAST_SUCCESS)
 
         document = {
             "owner": OWNER,
@@ -2968,6 +2861,22 @@ def install_background(kind, manifest):
                 "后台定时器未正确加载。"
             )
 
+        # 在启用后台任务之前验证辅助程序能否独立启动。
+
+        result = run(
+            PYTHON_BIN,
+            "-I",
+            "-B",
+            str(HELPER),
+            "--version",
+            timeout=15,
+        )
+
+        if result.stdout.strip() != VERSION:
+            raise AppError(
+                "后台程序版本验证失败。"
+            )
+
         tx.timer_touched = True
 
         if not unit_enabled(TIMER_NAME):
@@ -2989,9 +2898,12 @@ def install_background(kind, manifest):
                 "后台定时器开机启动设置失败。"
             )
 
-        current_kind, _ = inspect_installation()
+        current_kind, current_manifest = inspect_installation()
 
-        if current_kind != "managed":
+        if (
+            current_kind != "managed"
+            or current_manifest != document
+        ):
             raise AppError(
                 "安装后的配置完整性检查失败。"
             )
@@ -3003,16 +2915,6 @@ def install_background(kind, manifest):
                         path
                     )
                 )
-
-        # 验证后台 Python 程序能独立启动。
-        run(
-            PYTHON_BIN,
-            "-I",
-            "-B",
-            str(HELPER),
-            "--version",
-            timeout=15,
-        )
 
         tx.commit()
 
@@ -3044,16 +2946,16 @@ def install():
                 "未找到 curl，请先安装 curl 和 ca-certificates。"
             )
 
-        kind, manifest = inspect_installation()
+        _, manifest = inspect_installation()
 
         verify_systemd_files()
 
         success("系统环境检查通过。")
 
-        # 必须先建立独立的 HTTPS 备用任务。
-        # chrony 故障不会撤销已经安装好的定时任务。
+        # 先配置独立的后台任务。
+        # chrony 故障不影响已安装的 HTTPS 定时器。
 
-        install_background(kind, manifest)
+        install_background(manifest)
 
         step(4, 5, "配置 NTP 时间同步")
 
@@ -3070,7 +2972,9 @@ def install():
             )
 
         if not ntp_running:
-            info("HTTPS 备用校时任务将独立运行。")
+            info(
+                "HTTPS 备用校时任务将独立运行。"
+            )
 
         step(5, 5, "检查时间同步状态")
 
@@ -3169,8 +3073,22 @@ def uninstall(ask=True):
 
         if ask:
             if not confirm("确认取消永久自动校时吗？"):
-                info("操作已取消，未修改系统配置。")
+                info(
+                    "操作已取消，未修改系统配置。"
+                )
                 return
+
+        current_kind, current_manifest = inspect_installation()
+
+        if (
+            current_kind != kind
+            or current_manifest != manifest
+        ):
+            raise AppError(
+                "配置在操作期间发生变化，已停止清理。"
+            )
+
+        verify_systemd_files()
 
         with transaction() as tx:
             tx.snapshot_timer()
@@ -3179,9 +3097,12 @@ def uninstall(ask=True):
 
             tx.stop_background()
 
-            current_kind, _ = inspect_installation()
+            current_kind, current_manifest = inspect_installation()
 
-            if current_kind != kind:
+            if (
+                current_kind != kind
+                or current_manifest != manifest
+            ):
                 raise AppError(
                     "配置在操作期间发生变化，已停止清理。"
                 )
@@ -3383,13 +3304,25 @@ def one_time_sync(interactive=True):
 
         try:
             if unit_active(TIMER_NAME):
-                field("后台定时器", "运行中", GREEN)
+                field(
+                    "后台定时器",
+                    "运行中",
+                    GREEN,
+                )
 
             else:
-                field("后台定时器", "未运行", GRAY)
+                field(
+                    "后台定时器",
+                    "未运行",
+                    GRAY,
+                )
 
         except AppError:
-            field("后台定时器", "无法确认", YELLOW)
+            field(
+                "后台定时器",
+                "无法确认",
+                YELLOW,
+            )
 
         line()
 
@@ -3432,6 +3365,8 @@ def show_status():
             ]
 
             if missing:
+                kind = "incomplete"
+
                 warn(
                     "程序文件不完整，请重新执行选项 1。"
                 )
@@ -3444,8 +3379,15 @@ def show_status():
         unit = find_chrony()
 
         if unit:
-            running = unit_active(unit)
-            startup = unit_enabled(unit)
+            data = unit_info(unit)
+
+            running = (
+                data.get("ActiveState") == "active"
+            )
+
+            startup = (
+                startup_state(unit, data) == "enabled"
+            )
 
             field(
                 "chrony 服务",
@@ -3467,7 +3409,11 @@ def show_status():
             )
 
     except AppError:
-        field("chrony 服务", "无法确认", YELLOW)
+        field(
+            "chrony 服务",
+            "无法确认",
+            YELLOW,
+        )
 
     try:
         other = find_other_ntp()
@@ -3493,8 +3439,15 @@ def show_status():
     else:
         field("NTP 同步", "无法确认", YELLOW)
 
-    running = unit_active(TIMER_NAME)
-    startup = unit_enabled(TIMER_NAME)
+    timer = unit_info(TIMER_NAME)
+
+    running = (
+        timer.get("ActiveState") == "active"
+    )
+
+    startup = (
+        startup_state(TIMER_NAME, timer) == "enabled"
+    )
 
     field(
         "后台定时器",
@@ -3511,13 +3464,10 @@ def show_status():
     if state is True:
         mode = "NTP 优先"
 
-    elif state is False and running and kind in (
-        "managed",
-        "legacy",
-    ):
+    elif state is False and running and kind == "managed":
         mode = "HTTPS 备用检查"
 
-    elif state is None and running:
+    elif state is None and running and kind == "managed":
         mode = "等待同步状态确认"
 
     else:
@@ -3525,7 +3475,7 @@ def show_status():
 
     field("当前模式", mode, CYAN)
 
-    if running and kind in ("managed", "legacy"):
+    if running and kind == "managed":
         field(
             "检查周期",
             "每 15 分钟",
@@ -3538,39 +3488,36 @@ def show_status():
             GRAY,
         )
 
-        if kind == "managed":
-            try:
-                record = read_success_record()
+        try:
+            record = read_success_record()
 
-                if record:
+            if record:
+                field(
+                    "上次 HTTPS 检查",
+                    format_time(record["wall"]),
+                    GRAY,
+                )
+
+                remaining = interval_remaining(record)
+
+                if remaining > 0:
+                    hours = int(remaining // 3600)
+
+                    minutes = int(
+                        remaining % 3600 // 60
+                    )
+
                     field(
-                        "上次 HTTPS 检查",
-                        format_time(record["wall"]),
+                        "HTTPS 剩余间隔",
+                        "{} 小时 {} 分钟".format(
+                            hours,
+                            minutes,
+                        ),
                         GRAY,
                     )
 
-                    remaining = interval_remaining()
-
-                    if remaining > 0:
-                        hours = int(
-                            remaining // 3600
-                        )
-
-                        minutes = int(
-                            remaining % 3600 // 60
-                        )
-
-                        field(
-                            "HTTPS 剩余间隔",
-                            "{} 小时 {} 分钟".format(
-                                hours,
-                                minutes,
-                            ),
-                            GRAY,
-                        )
-
-            except (AppError, OSError):
-                warn("无法读取 HTTPS 校时记录。")
+        except (AppError, OSError):
+            warn("无法读取 HTTPS 校时记录。")
 
         try:
             task = unit_info(SERVICE_NAME)
@@ -3592,7 +3539,7 @@ def show_status():
 
 # ================================================================
 # 环境自检
-# 只读取状态，不安装服务，不修改时区或系统时间。
+# 只读取环境，不修改时区、时间或服务配置。
 # ================================================================
 
 def self_check():
@@ -3670,7 +3617,9 @@ def self_check():
             issues.append(str(exc))
 
     else:
-        issues.append("当前环境未运行 systemd。")
+        issues.append(
+            "当前环境未运行 systemd。"
+        )
 
     for command in (
         "curl",
@@ -3684,7 +3633,10 @@ def self_check():
 
         else:
             field(command, "未安装", RED)
-            issues.append("缺少命令：{}".format(command))
+
+            issues.append(
+                "缺少命令：{}".format(command)
+            )
 
     if shutil.which("chronyc"):
         field(
@@ -3712,10 +3664,11 @@ def self_check():
         kind, _ = inspect_installation()
 
         if kind == "empty":
-            field("后台配置", "尚未安装", GRAY)
-
-        elif kind == "legacy":
-            field("后台配置", "可直接更新", CYAN)
+            field(
+                "后台配置",
+                "尚未安装",
+                GRAY,
+            )
 
         else:
             missing = [
@@ -3725,10 +3678,18 @@ def self_check():
             ]
 
             if missing:
-                warn("部分后台文件缺失，可通过选项 1 修复。")
+                issues.append(
+                    "后台文件缺失，请通过选项 1 修复：{}".format(
+                        "、".join(missing)
+                    )
+                )
 
             else:
-                field("后台配置", "文件摘要正常", GREEN)
+                field(
+                    "后台配置",
+                    "文件摘要正常",
+                    GREEN,
+                )
 
         if has_systemd():
             verify_systemd_files()
@@ -3739,19 +3700,36 @@ def self_check():
     state = ntp_state()
 
     if state is True:
-        field("NTP 同步", "已同步", GREEN)
+        field(
+            "NTP 同步",
+            "已同步",
+            GREEN,
+        )
 
     elif state is False:
-        field("NTP 同步", "暂未完成", YELLOW)
+        field(
+            "NTP 同步",
+            "暂未完成",
+            YELLOW,
+        )
 
     else:
-        field("NTP 同步", "无法判断", YELLOW)
-        issues.append("无法可靠读取系统同步状态。")
+        field(
+            "NTP 同步",
+            "无法判断",
+            YELLOW,
+        )
+
+        issues.append(
+            "无法可靠读取系统同步状态。"
+        )
 
     try:
         desired_files()
 
-        success("后台程序源码编译检查通过。")
+        success(
+            "后台程序源码编译检查通过。"
+        )
 
     except (AppError, SyntaxError, OSError) as exc:
         issues.append(str(exc))
@@ -3767,20 +3745,24 @@ def self_check():
         return 1
 
     success("基础环境检查通过。")
-    info("本次检查没有修改系统时间和服务配置。")
+
+    info(
+        "本次检查没有修改系统时间和服务配置。"
+    )
 
     return 0
 
 
 # ================================================================
 # HTTPS 独立测试
-# 不写入系统时间。
 # ================================================================
 
 def test_https():
     title("HTTPS 时间来源测试")
 
-    info("仅检测网络和参考时间，不修改系统时间。")
+    info(
+        "仅检测网络和参考时间，不修改系统时间。"
+    )
 
     out()
 
@@ -3928,7 +3910,10 @@ def main_menu():
             return 0
 
         if choice not in ("1", "2", "3"):
-            warn("请输入有效选项：0、1、2 或 3。")
+            warn(
+                "请输入有效选项：0、1、2 或 3。"
+            )
+
             time.sleep(1)
             continue
 
@@ -4119,7 +4104,9 @@ if __name__ == "__main__":
         sys.exit(1)
 
     except OSError as exc:
-        error("系统操作失败：{}".format(exc))
+        error(
+            "系统操作失败：{}".format(exc)
+        )
         sys.exit(1)
 
     except Exception as exc:
