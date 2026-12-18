@@ -1,6 +1,7 @@
 # AKDNS
 
 ``` bash
+rm -f /root/akdns.sh && \
 curl -fsSL https://raw.githubusercontent.com/manfly17/aktools/refs/heads/main/akdns.sh \
   -o /root/akdns.sh && \
 chmod +x /root/akdns.sh && \
@@ -10,6 +11,7 @@ bash /root/akdns.sh
 ### 系统清理工具
 
 ```bash
+rm -f /root/sys-clean.sh && \
 curl -fsSL https://raw.githubusercontent.com/manfly17/Xboard-Node/refs/heads/dev/sys-clean-4.3.sh \
   -o /root/sys-clean.sh && \
 chmod +x /root/sys-clean.sh && \
@@ -50,6 +52,7 @@ bash /root/fix-time.sh Asia/Shanghai
 #### 下载并运行
 
 ```bash
+rm -f /root/install-deps.sh && \
 curl -fsSL https://raw.githubusercontent.com/manfly17/Xboard-Node/refs/heads/dev/install-deps-2.3.sh \
   -o /root/install-deps.sh &&
 chmod +x /root/install-deps.sh &&
