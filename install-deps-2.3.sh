@@ -52,34 +52,28 @@ export SYSTEMD_PAGER=cat
 # 1. 输出及错误处理
 # ============================================================
 
-if [[ -t 1 ]]; then
-    RED=$'\033[31m'
-    GREEN=$'\033[32m'
-    YELLOW=$'\033[33m'
-    BLUE=$'\033[34m'
-    RESET=$'\033[0m'
-else
-    RED=''
-    GREEN=''
-    YELLOW=''
-    BLUE=''
-    RESET=''
-fi
-
-info() {
-    printf '%s\n' "${BLUE}[信息]${RESET} $*"
+# 每次输出按当前文件描述符判断，重定向到文件的内容保持纯文本。
+ui_line() {
+    local start='' reset=''
+    if [[ -t 1 && "${TERM:-}" != dumb && -z "${NO_COLOR:-}" ]]; then
+        start=$'\033['"$1"'m'
+        reset=$'\033[0m'
+    fi
+    printf '  %s%s%s%s\n' "$start" "$2" "$reset" "${3-}"
 }
 
-ok() {
-    printf '%s\n' "${GREEN}[成功]${RESET} $*"
-}
+ui_rule()    { ui_line 2 '------------------------------------------------------------'; }
+ui_title()   { printf '\n'; ui_line '1;36' "$1" "${2:+    $2}"; ui_rule; }
+ui_section() { ui_line '1;36' "$1" "${2:+    $2}"; }
+ui_field()   { ui_line 1 "$1" "    $2"; }
+info()       { ui_line 36 '[提示]' "  $*"; }
+ok()         { ui_line 32 '[成功]' "  $*"; }
+warn()       { ui_line '1;33' '[注意]' "  $*" >&2; }
+err()        { ui_line '1;31' '[错误]' "  $*" >&2; }
 
-warn() {
-    printf '%s\n' "${YELLOW}[提醒]${RESET} $*" >&2
-}
-
-err() {
-    printf '%s\n' "${RED}[错误]${RESET} $*" >&2
+ui_step() {
+    printf '\n'
+    ui_section "[$1/5]" "$2"
 }
 
 die() {
@@ -92,10 +86,9 @@ on_error() {
     local line="$2"
     local function_name="$3"
     # 不回显完整命令。带引号、空格和 URL 的凭据无法用简单正则可靠脱敏。
-    err "脚本异常退出（状态码：${exit_code}）"
-    err "出错位置：第 ${line} 行"
-    err "所在函数：${function_name}"
-    err "已成功安装的软件包不会自动卸载。请检查上方输出。"
+    err "脚本异常退出（状态码 $exit_code）"
+    ui_field "出错位置" "第 $line 行，函数 $function_name" >&2
+    ui_field "处理建议" "请先查看上方报错。已安装的软件包会保留。" >&2
 }
 trap 'rc=$?; on_error "$rc" "$LINENO" "${FUNCNAME[0]:-main}"; exit "$rc"' ERR
 
@@ -202,7 +195,7 @@ EOF
     )
 
     APT_UPDATED=0
-    info "Debian 11 已启用隔离的官方归档源与缓存；不会改写系统原有 sources.list 文件。"
+    info "Debian 11 使用独立的官方归档源和缓存，系统 sources.list 保持原样。"
 }
 
 cleanup_stale_docker_source_temps() {
@@ -279,11 +272,11 @@ check_dpkg_audit() {
         :
     else
         audit_rc=$?
-        err "执行 dpkg --audit 失败（状态码：${audit_rc}）："
+        err "dpkg --audit 执行失败（状态码 $audit_rc）。"
         if [[ -n "$audit_output" ]]; then
             printf '%s\n' "$audit_output" >&2
         fi
-        die "无法确认当前 dpkg 状态，为安全起见停止。"
+        die "无法确认 dpkg 状态，已停止安装。"
     fi
 
     [[ -z "$audit_output" ]] && return 0
@@ -291,9 +284,9 @@ check_dpkg_audit() {
     # 这些标题表示存在未完成安装、配置或损坏的软件包。
     # 强制 C locale，避免系统语言改变诊断标题而漏检。
     if LC_ALL=C grep -Eq '^[[:space:]]*(The following packages|These packages)' <<< "$audit_output"; then
-        err "dpkg 检测到未完成安装、配置或异常状态的软件包："
+        err "dpkg 检测到以下软件包尚未配置完成或状态异常。"
         printf '%s\n' "$audit_output" >&2
-        die "请先修复上述 dpkg 状态，再继续运行本脚本。"
+        die "请先修复上方软件包的状态，再运行本脚本。"
     fi
 
     # 仅接受明确的 dpkg warning 块及其缩进行。
@@ -309,12 +302,12 @@ check_dpkg_audit() {
         { unknown_output = 1 }
         END { exit !(saw_warning && !unknown_output) }
     ' <<< "$audit_output"; then
-        warn "dpkg --audit 仅报告状态数据库解析警告，未发现未完成安装/配置的软件包："
+        warn "dpkg 仅报告数据库解析警告，未发现未完成安装或配置的软件包。"
         printf '%s\n' "$audit_output" >&2
         return 0
     fi
 
-    err "dpkg --audit 返回无法识别的输出；为避免忽略潜在问题，按异常状态处理："
+    err "无法识别 dpkg --audit 的输出，已停止安装。"
     printf '%s\n' "$audit_output" >&2
     die "请人工检查 dpkg 输出并修复后重试。"
 }
@@ -330,17 +323,17 @@ apt_cache() {
 
 apt_update() {
     if (( APT_UPDATED == 1 )); then
-        info "本次运行的 APT 软件包索引已更新，跳过重复更新。"
+        info "本次运行已更新 APT 索引，跳过重复更新。"
         return 0
     fi
 
     local output rc=0
-    info "更新 APT 软件包索引……"
+    info "正在更新 APT 软件包索引…"
     output="$(apt_get -o APT::Update::Error-Mode=any update 2>&1)" || rc=$?
     printf '%s\n' "$output"
     # 较早版本的 apt 可能忽略 Error-Mode。拒绝使用下载失败后沿用的旧索引。
     if (( rc != 0 )) || grep -Eq '^(Err:|E:|W: (Failed to fetch|Some index files failed))' <<< "$output"; then
-        die "APT 索引未完整更新，停止安装。请检查网络、源和签名。"
+        die "APT 索引更新不完整，已停止安装。请检查网络、软件源和签名。"
     fi
     APT_UPDATED=1
     ok "APT 软件包索引更新完成。"
@@ -417,7 +410,7 @@ check_apt_plan() {
         return 0
     fi
 
-    info "检查软件包安装计划……"
+    info "正在核对 APT 模拟安装计划…"
 
     simulation="$(
         apt_get -s \
@@ -426,7 +419,7 @@ check_apt_plan() {
             --no-remove \
             install "$@" 2>&1
     )" || {
-        err "APT 无法生成安装计划，详细输出如下："
+        err "APT 无法生成安装计划，详情见下方输出。"
         printf '%s\n' "$simulation" >&2
         return 1
     }
@@ -454,10 +447,10 @@ check_apt_plan() {
     install_count="$(awk '$1=="Inst"{n++} END{print n+0}' <<< "$simulation")"
     (( install_count > 0 )) || { err "没有可核对的新增安装计划，停止执行。"; return 1; }
     APT_SIMULATION="$simulation"
-    info "APT 安装计划摘要：新增安装 ${install_count} 个软件包；升级 0 个；删除 0 个。"
+    info "APT 计划    新装 $install_count 个    升级 0 个    删除 0 个"
 
     if [[ "${INSTALL_DEPS_VERBOSE:-0}" == "1" ]]; then
-        info "完整 APT 模拟计划："
+        info "完整的 APT 模拟安装计划"
         printf '%s\n' "$simulation"
     fi
 
@@ -478,7 +471,7 @@ check_post_install_apt_state() {
         # 本次新增依赖的满足性主要由 apt-get install --no-upgrade --no-remove
         # 成功完成来保证，dpkg --audit 再检查安装后的包配置状态。
         check_dpkg_audit
-        info "Debian 11 隔离源模式：dpkg --audit 检查通过，跳过 apt-get check。"
+        info "Debian 11 使用独立软件源。dpkg 检查已通过，跳过 apt-get check。"
         return 0
     fi
 
@@ -498,9 +491,9 @@ apt_install_safe() {
         die "安装计划未通过安全检查，已停止安装。"
     }
 
-    info "开始安装以下软件包："
+    info "准备安装以下软件包"
 
-    printf '  - %s\n' "${packages[@]}"
+    printf '          - %s\n' "${packages[@]}"
 
     if [[ -z "$APT_GUARD_DIR" ]]; then
         APT_GUARD_DIR="$(mktemp -d /run/install-deps-plan.XXXXXXXX)" || die "无法创建 APT 校验目录。"
@@ -509,7 +502,7 @@ apt_install_safe() {
     prepare_apt_guard install "$APT_SIMULATION" "$APT_GUARD_DIR" || die "无法核对模拟安装计划。"
     if ! apt_get "${APT_GUARD_OPTIONS[@]}" --no-upgrade --no-install-recommends --no-remove \
         install -y "${packages[@]}" </dev/null; then
-        die "安装失败。请检查计划变化、APT 及 dpkg 输出，已安装的软件包不会自动卸载。"
+        die "安装失败，已安装的软件包会保留。请核对安装计划和 APT、dpkg 输出。"
     fi
     # 软件已经安装，保留其维护源。之后启动服务失败也不卸载或替换软件。
     if [[ -n "$SOURCE_DRAFT" || -n "$KEY_DRAFT" ]]; then REPO_COMMITTED=1; fi
@@ -527,36 +520,32 @@ apt_install_safe() {
 
 (( $# <= 1 )) || die "只允许一个帮助或版本选项。"
 if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
+    ui_title "系统依赖安装与检查" "v${SCRIPT_VERSION}"
     cat <<EOF
-install-deps.sh ${SCRIPT_VERSION}
-2.3 维护版。校验安装计划和来源，安装失败时尝试撤销本次未提交的 Docker 源变更。
+  bash ${0##*/} [选项]
 
-用法：bash ${0##*/} [选项]
+  不带参数运行时，检查基础依赖、Docker 和 Compose，补装缺失项。
+  已有软件和 Docker 数据会保留。脚本不会主动升级或卸载软件。
+  安装前核对软件来源和计划，失败时尝试撤销尚未提交的源变更。
 
-选项：
-  -h, --help      显示帮助
-  -V, --version   显示版本
-
-脚本执行依赖检查与必要安装；不执行升级、不主动删除软件包，
-不会自动替换已存在的 Docker，也不会删除 Docker 数据。
-
-环境变量：
-  INSTALL_DEPS_VERBOSE=1  显示完整 APT 模拟安装计划
+  -h, --help              显示帮助
+  -V, --version           显示版本
+  INSTALL_DEPS_VERBOSE=1  显示完整的 APT 模拟安装计划（环境变量）
 EOF
     exit 0
 elif [[ "${1:-}" == "--version" || "${1:-}" == "-V" ]]; then
     echo "install-deps.sh ${SCRIPT_VERSION}"
     exit 0
 elif (($# > 0)); then
-    die "未知参数：$1（使用 --help 查看用法）"
+    die "未知参数 $1。请用 --help 查看用法。"
 fi
 
 if [[ "$EUID" -ne 0 ]]; then
-    die "请使用 root 用户运行此脚本。"
+    die "请以 root 身份运行脚本。"
 fi
 
 if ! command_exists flock; then
-    die "系统缺少 flock，无法确保安装脚本不会并发运行。"
+    die "缺少 flock，无法防止多个安装进程同时运行。"
 fi
 
 for required in dpkg dpkg-query apt-get apt-cache awk grep sed timeout mktemp stat chmod find sha256sum; do
@@ -566,7 +555,7 @@ run_mode="$(stat -c %a /run)" || die "无法检查 /run。"
 [[ -d /run && -O /run && ! -L /run && "$run_mode" =~ ^[0-7]{3,4}$ ]] &&
     (( (8#$run_mode & 0022) == 0 )) || die "/run 权限异常。"
 if [[ -L "$SCRIPT_LOCK_FILE" || ( -e "$SCRIPT_LOCK_FILE" && ! -f "$SCRIPT_LOCK_FILE" ) ]]; then
-    die "脚本锁路径不是普通文件或是符号链接：${SCRIPT_LOCK_FILE}；为避免跟随异常路径，已停止。"
+    die "安装锁路径异常，已停止运行。请检查 $SCRIPT_LOCK_FILE 是否为普通文件。"
 fi
 if [[ -f "$SCRIPT_LOCK_FILE" ]]; then
     [[ -O "$SCRIPT_LOCK_FILE" && "$(stat -c %h -- "$SCRIPT_LOCK_FILE")" == 1 ]] || die "锁文件身份异常。"
@@ -575,7 +564,7 @@ if ! { exec 9>>"$SCRIPT_LOCK_FILE"; } 2>/dev/null; then
     die "无法打开安装锁：$SCRIPT_LOCK_FILE"
 fi
 if ! flock -w 120 9; then
-    die "等待 120 秒后仍无法获取安装锁，请确认是否有其他 install-deps.sh 正在运行。"
+    die "等待安装锁超过 120 秒。请确认是否有其他安装脚本正在运行。"
 fi
 
 # ============================================================
@@ -597,8 +586,11 @@ OS_PRETTY="${PRETTY_NAME:-Unknown}"
 
 ARCH="$(dpkg --print-architecture 2>/dev/null || true)"
 
-info "检测系统：${OS_PRETTY}"
-info "系统架构：${ARCH}"
+ui_title "系统依赖安装与检查" "v${SCRIPT_VERSION}"
+printf '  %s\n' '只补装缺失的依赖，保留现有软件和 Docker 数据。'
+ui_step 1 "系统环境"
+ui_field "系统版本" "$OS_PRETTY"
+ui_field "系统架构" "$ARCH"
 
 case "$OS_ID" in
 
@@ -640,7 +632,7 @@ if [[ -z "$OS_CODENAME" ]]; then
     die "无法获取系统发行版代号（ID=${OS_ID:-未知}，VERSION_ID=${OS_VERSION:-未知}，UBUNTU_CODENAME=${UBUNTU_CODENAME:-未提供}）。"
 fi
 if [[ ! "$OS_CODENAME" =~ ^[a-z0-9][a-z0-9.-]*$ ]]; then
-    die "系统发行版代号包含非预期字符：${OS_CODENAME}；为避免生成异常 APT 源配置，已停止。"
+    die "发行版代号 $OS_CODENAME 含意外字符，已停止生成 APT 配置。"
 fi
 
 if [[ -z "$ARCH" ]]; then
@@ -666,17 +658,17 @@ if [[ "$OS_ID" == "debian" ]] && debian_is_eol "$OS_VERSION"; then
 fi
 
 # 在任何 APT 安装动作前检查 dpkg 状态，避免在已有半配置状态上继续叠加变更。
-info "检查 dpkg 状态……"
+info "正在检查 dpkg 状态…"
 check_dpkg_audit
 
-info "检查现有 APT 依赖状态……"
+info "正在检查 APT 依赖关系…"
 if [[ -n "${APT_TEMP_DIR:-}" ]]; then
     # Debian 11 隔离 lists 不包含系统原有第三方源索引，apt-get check
     # 可能误报已安装的第三方软件包（例如已有 docker-ce）不可安装。
-    info "Debian 11 隔离源模式：跳过 apt-get check；前置 dpkg --audit 已通过。"
+    info "Debian 11 使用独立软件源。dpkg 初检已通过，跳过 apt-get check。"
 else
     if ! apt_get check </dev/null; then
-        die "当前系统在运行本脚本前就存在 APT 依赖问题，请先修复后重试。"
+        die "系统中已有 APT 依赖问题。请修复后重试。"
     fi
 fi
 
@@ -684,7 +676,7 @@ fi
 # 7. 检测基础依赖
 # ============================================================
 
-info "检查基础依赖……"
+ui_step 2 "基础依赖"
 
 MISSING_PACKAGES=()
 for package in ca-certificates curl git python3; do
@@ -692,7 +684,7 @@ for package in ca-certificates curl git python3; do
         if [[ "$package" != ca-certificates ]] && ! command_exists "$package"; then
             die "$package 已登记安装，但命令不可用。请先修复该软件包。"
         fi
-        ok "$package 已安装，跳过。"
+        ui_line 32 "[已安装]" "  $package"
     else
         MISSING_PACKAGES+=("$package")
     fi
@@ -704,9 +696,9 @@ done
 
 if ((${#MISSING_PACKAGES[@]} > 0)); then
 
-    info "发现以下缺失的基础依赖："
+    info "将补装以下基础依赖"
 
-    printf '  - %s\n' "${MISSING_PACKAGES[@]}"
+    printf '          - %s\n' "${MISSING_PACKAGES[@]}"
 
     apt_update
 
@@ -714,7 +706,7 @@ if ((${#MISSING_PACKAGES[@]} > 0)); then
 
 else
 
-    ok "基础依赖已全部安装，无需重复安装。"
+    ok "基础依赖齐全，无需安装。"
 
 fi
 
@@ -724,7 +716,7 @@ fi
 
 if ((${#MISSING_PACKAGES[@]} > 0)); then
 
-    info "验证刚刚安装的基础依赖……"
+    info "正在验证新安装的命令…"
 
     for command_name in curl git python3; do
 
@@ -738,7 +730,7 @@ if ((${#MISSING_PACKAGES[@]} > 0)); then
 
 else
 
-    ok "基础依赖已在本次运行的第 7 节检查中全部通过，跳过重复验证。"
+    printf '          %s\n' "已跳过重复验证。"
 
 fi
 
@@ -851,7 +843,7 @@ validate_docker_key() {
     grep -qx -- '-----BEGIN PGP PUBLIC KEY BLOCK-----' "$key" &&
         grep -qx -- '-----END PGP PUBLIC KEY BLOCK-----' "$key" || return 1
     if ! command_exists gpg; then
-        warn "未安装 gpg，将由 APT 的 Signed-By 指纹限制及仓库签名校验确认密钥。"
+        warn "未检测到 gpg。APT 将按 Signed-By 指纹和仓库签名校验密钥。"
         return 0
     fi
     TEMP_GPG_DIR="$(mktemp -d /run/docker-gpg-check.XXXXXXXX)" || return 1
@@ -876,7 +868,7 @@ publish_docker_source() {
             err "原配置变化或备份失败，拒绝覆盖。"
             return 1
         fi
-        info "旧 Docker 源备份保存于 $SOURCE_BACKUP"
+        info "原 Docker 源已备份到 $SOURCE_BACKUP"
         TEMP_SOURCE_FILE="$(mktemp -d /etc/apt/sources.list.d/.docker-publish.XXXXXXXX)" || return 1
         ln -T -- "$SOURCE_DRAFT" "$TEMP_SOURCE_FILE/new" || return 1
         [[ -f "$DOCKER_SOURCE" && ! -L "$DOCKER_SOURCE" && "$(file_digest "$DOCKER_SOURCE")" == "$old_hash" ]] || return 1
@@ -890,7 +882,7 @@ validate_apt_config_dir() {
     local dir="$1" owner mode
 
     if [[ -L "$dir" ]]; then
-        die "APT 配置目录是符号链接，为避免写入非预期位置，已停止：$dir"
+        die "APT 配置目录是符号链接，已停止写入。请检查 $dir"
     fi
     if [[ ! -d "$dir" ]]; then
         if ! install -d -m 0755 -- "$dir"; then
@@ -925,7 +917,7 @@ validate_root_apt_file() {
 configure_docker_repository() {
     local desired existing="" source_hash="" found="" use_external=0 raw=""
     local base="https://download.docker.com/linux/$OS_ID"
-    info "检查 Docker 官方软件源……"
+    info "正在检查 Docker 官方软件源…"
     validate_apt_config_dir /etc/apt
     validate_apt_config_dir /etc/apt/sources.list.d
     cleanup_stale_docker_source_temps
@@ -938,7 +930,7 @@ configure_docker_repository() {
         existing="$(normalize_docker_source "$raw")"
         # 不把用户注释停用的源重新激活，不覆盖混合源、选项或自定义密钥。
         if [[ "$existing" != "$desired" && ! "$existing" =~ ^deb\ \[arch=[a-z0-9-]+\ signed-by=/etc/apt/keyrings/docker\.asc(,$DOCKER_FPR)?\]\ https://download\.docker\.com/linux/(debian|ubuntu)\ [a-z0-9.-]+\ stable$ ]]; then
-            die "脚本源已停用或存在自定义内容，保留原文件，请先核对 $DOCKER_SOURCE"
+            die "脚本管理的软件源已停用或含自定义配置。已保留原文件，请核对 $DOCKER_SOURCE"
         fi
     elif found="$(find_docker_repository_file)"; then
         use_external=1
@@ -991,8 +983,8 @@ configure_docker_repository() {
 err_debian11_docker_eol_context() {
     if [[ "$OS_ID" == "debian" && "$OS_VERSION" == "11" ]]; then
         err "Debian 11（Bullseye）已于 2026-08-31 结束 LTS 支持。"
-        err "Docker 官方可能已停止或调整 Bullseye 软件包供应；这不一定是本次失败的唯一原因。"
-        err "建议迁移到 Debian 12/13，或先自行确认 Docker 官方仍提供当前架构的 Bullseye 软件包。"
+        err "Docker 官方可能已调整或停止提供 Bullseye 软件包。具体原因请查看 APT 输出。"
+        err "请核对当前架构的软件包供应情况，或考虑迁移至 Debian 12、13。"
     fi
 }
 
@@ -1047,7 +1039,7 @@ verify_candidate() {
     candidate_origin_ok "$mode" "$candidate" "$policy" ||
         die "$package 的来源、发行代号或架构不符合要求，或存在同版本混合源。"
     VERIFIED_VERSION="$candidate"
-    ok "$package 候选版本 $candidate 来源检查通过。"
+    ok "$package $candidate 的来源已核实。"
 }
 
 install_distro_compose() {
@@ -1087,9 +1079,9 @@ start_and_check_docker() {
         die "Docker 命令不存在。"
     fi
 
-    info "检查 Docker 服务状态……"
+    info "正在检查 Docker 服务…"
     if timeout -k 2 10 docker info >/dev/null 2>&1; then
-        ok "Docker 服务正常运行；保留现有服务启用状态及配置。"
+        ok "Docker 服务运行正常，保留现有配置和启动设置。"
         return 0
     fi
 
@@ -1101,13 +1093,13 @@ start_and_check_docker() {
         die "Docker 服务单元不存在。"
     fi
 
-    info "尝试启动 Docker 服务……"
+    info "正在启动 Docker 服务…"
     if ! timeout -k 5 100 systemctl start docker; then
         die "systemctl start docker 执行失败，请检查 systemctl status docker。"
     fi
 
     if ! wait_for_docker; then
-        die "Docker 服务在规定时间内未就绪，请检查 systemctl status docker 和 journalctl -u docker。"
+        die "Docker 未在规定时间内就绪。请检查 systemctl status docker 和 journalctl -u docker。"
     fi
     ok "Docker 服务启动并通过就绪检查。"
 }
@@ -1115,27 +1107,27 @@ start_and_check_docker() {
 # ============================================================
 # 12. 检查 Docker
 # ============================================================
-
+ui_step 3 "Docker 引擎"
 COMPOSE_SOURCE="未判定"
 DOCKER_INSTALLED_FRESH=0
 
 # podman-docker 提供 docker 命令兼容层，但底层运行时是 Podman；不能据此认定 Docker 已安装。
 # 为避免误启动/误判运行时，也避免 Docker CE 与该兼容包发生冲突，检测到时明确停止。
 if pkg_installed podman-docker; then
-    die "检测到 podman-docker 软件包。它提供 Docker CLI 兼容命令，但底层是 Podman；本脚本不会将其识别为 Docker CE，也不会自动卸载或替换。请人工确认运行时后再执行。"
+    die "检测到 podman-docker，当前运行时为 Podman。已保留现有安装，请确认运行时后再试。"
 fi
 
 if pkg_installed docker-ce && ! command_exists docker; then
-    die "docker-ce 软件包已安装，但 docker 命令不存在；请先修复软件包（可检查 dpkg --verify docker-ce），脚本不会自动重装或覆盖现有 Docker。"
+    die "已安装 docker-ce，但找不到 docker 命令。请用 dpkg --verify docker-ce 检查安装。"
 fi
 
 if pkg_installed docker-ce-cli && ! command_exists docker; then
-    die "docker-ce-cli 软件包已安装，但 docker 命令不存在；请先修复 Docker CLI 软件包，脚本不会自动覆盖现有 Docker。"
+    die "已安装 docker-ce-cli，但找不到 docker 命令。请先修复 Docker CLI。"
 fi
 
 if command_exists docker; then
 
-    info "检测到已有 Docker，保留当前 Docker 环境。"
+    info "沿用已安装的 Docker。"
 
     start_and_check_docker
 
@@ -1153,7 +1145,7 @@ else
 
     for package in docker-doc docker-compose docker-compose-v2 containerd runc; do
         if pkg_installed "$package"; then
-            warn "检测到已安装软件包 ${package}；继续前由 APT 模拟计划确认不会升级或删除现有软件包。"
+            warn "已安装 $package。继续前会核对 APT 计划，避免升级或删除现有软件。"
         fi
     done
 
@@ -1184,10 +1176,10 @@ fi
 # ============================================================
 # 13. Docker Compose V2 检查
 # ============================================================
-
+ui_step 4 "Docker Compose"
 if (( DOCKER_INSTALLED_FRESH )); then
 
-    info "Docker CE 和 Compose 已安装，将统一验证。"
+    info "已随 Docker CE 安装 Compose，稍后统一验证。"
 
 else
 
@@ -1200,24 +1192,24 @@ else
         elif pkg_installed docker-compose; then
             COMPOSE_SOURCE="发行版 docker-compose"
         else
-            COMPOSE_SOURCE="现有环境（非上述两个软件包来源）"
+            COMPOSE_SOURCE="现有环境中的 Compose 插件"
         fi
-        ok "Docker Compose V2 已安装，跳过。"
+        ok "已检测到 Docker Compose，跳过安装。"
 
     else
 
         compose_rc=$?
         if (( compose_rc >= 124 )); then
-            die "Docker Compose 版本检查超时、被中断或无法执行（退出码 $compose_rc），已停止补装。"
+            die "Compose 版本检查超时、中断或无法执行（退出码 $compose_rc），已停止补装。"
         fi
-        warn "未检测到 Docker Compose V2。"
+        warn "未检测到可用的 Docker Compose v2 或更高版本。"
         if pkg_installed docker-compose-plugin || pkg_installed docker-compose-v2; then
             die "已安装 Compose 插件但无法调用，请检查现有 CLI、插件路径和权限。"
         fi
 
         if pkg_installed docker-ce-cli; then
 
-            info "检测到 Docker CE CLI，准备补装 Compose V2。"
+            info "已检测到 Docker CE CLI，准备补装 Compose 插件。"
 
             configure_docker_repository
 
@@ -1228,7 +1220,7 @@ else
 
         else
 
-            info "当前 Docker 并非通过 Docker CE CLI 软件包安装。"
+            info "当前 Docker 来自其他安装渠道，将检查发行版提供的 Compose 软件包。"
 
             if ! is_systemd; then
                 die "当前环境无法安全补装 Compose V2。"
@@ -1248,10 +1240,11 @@ fi
 # 14. 最终验证
 # ============================================================
 
-info "检查 dpkg 是否存在未完成配置的软件包……"
+ui_step 5 "最终验证"
+info "正在核对 dpkg 的软件包状态…"
 check_dpkg_audit
 
-info "执行最终依赖检查……"
+info "正在验证基础命令、Docker 服务和 Compose 版本…"
 
 for command_name in \
     curl \
@@ -1293,29 +1286,15 @@ fi
 # 15. 输出结果
 # ============================================================
 
+ui_title "检查结果" "v${SCRIPT_VERSION}"
+ok "系统依赖安装及检查全部通过。"
 printf '\n'
-printf '%s\n' "============================================"
-printf '脚本版本：%s\n' "$SCRIPT_VERSION"
-ok "系统依赖安装及检查全部通过！"
-printf '%s\n' "============================================"
-printf '\n'
-printf '系统信息：%s\n' "$OS_PRETTY"
-printf 'CPU 架构：%s\n' "$ARCH"
-printf '\n'
-printf '%s\n' "基础依赖："
-printf '%s\n' "  ca-certificates : OK"
-printf '%s\n' "  curl            : OK"
-printf '%s\n' "  git             : OK"
-printf '%s\n' "  python3         : OK"
-printf '\n'
-printf '%s\n' "Docker 环境："
-printf '%s\n' "$DOCKER_VERSION" "$COMPOSE_VERSION"
-printf 'Compose 来源：%s\n' "$COMPOSE_SOURCE"
-printf '\n'
-printf '%s\n' "Docker 服务："
-ok "运行正常"
-printf '\n'
-printf '%s\n' "============================================"
-printf '%s\n' "本脚本仅负责系统依赖安装与检查。"
-printf '%s\n' "============================================"
+ui_field "系统版本" "$OS_PRETTY"
+ui_field "系统架构" "$ARCH"
+ui_field "基础依赖" "ca-certificates、curl、git、python3"
+ui_field "引擎版本" "$DOCKER_VERSION"
+ui_field "插件版本" "$COMPOSE_VERSION"
+ui_field "插件来源" "$COMPOSE_SOURCE"
+ui_field "服务状态" "Docker 运行正常"
+ui_rule
 printf '\n'
