@@ -24,9 +24,10 @@ bash /root/sys-clean.sh
 rm -f /root/fix-time.sh && \
 curl -fsSL https://raw.githubusercontent.com/manfly17/Xboard-Node/refs/heads/dev/fix-time.sh \
   -o /root/fix-time.sh && \
-sed -i 's/\r$//' /root/fix-time.sh && \
-chmod +x /root/fix-time.sh && \
-bash /root/fix-time.sh Asia/Shanghai
+sed -i '1s/^\xEF\xBB\xBF//;s/\r$//' /root/fix-time.sh && \
+chmod 700 /root/fix-time.sh && \
+bash -n /root/fix-time.sh && \
+bash /root/fix-time.sh
 ```
 
 # Xboard-Node
