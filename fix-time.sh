@@ -2,188 +2,205 @@
 #!/usr/bin/env bash
 # ============================================================
 # VPS 永久自动校时工具
-# Version: 2.2.0
-#
-# 首选：chrony / NTP 持续自动同步
-# 备用：HTTPS Date 定时校时
-#
-# HTTP 备用策略：
-#   正常校时：每 12 小时
-#   失败重试：每 15 分钟
-#   开机首次检查：2 分钟后
-#
-# 特性：
-#   1. chrony 服务运行与实际 NTP 同步状态分开判断
-#   2. chrony 未同步时启用 HTTP 备用校时
-#   3. chrony 恢复同步后，HTTP 自动停止修改系统时间
-#   4. 不卸载 chrony，不修改用户现有 NTP 源配置
-#
-# 用法：
-#   bash fix-time.sh
-#   bash fix-time.sh Asia/Shanghai
+# Version: 3.0.0
+# 功能：永久自动校时 / 取消永久自动校时 / 立即校准一次
 # ============================================================
 
 set -u
 
-SCRIPT_VERSION="2.2.0"
-TZ_TARGET="${1:-Asia/Shanghai}"
+SCRIPT_VERSION="3.0.0"
+TIMEZONE="Asia/Shanghai"
 
-HTTP_SYNC_SCRIPT="/usr/local/sbin/fix-time-http-sync"
+HTTP_DIR="/var/lib/fix-time-http"
+HTTP_HELPER="/usr/local/sbin/fix-time-http-sync"
 HTTP_SERVICE="/etc/systemd/system/fix-time-http.service"
 HTTP_TIMER="/etc/systemd/system/fix-time-http.timer"
-HTTP_STATE="/var/lib/fix-time-http/last-success"
 
-NORMAL_INTERVAL=43200
-RETRY_INTERVAL=900
+# -------------------- 终端颜色 --------------------
 
-CHRONY_UNIT=""
-CHRONY_INSTALLED=0
-CHRONY_RUNNING=0
-CHRONY_SYNCED=0
-HTTP_ENABLED=0
+if [[ -t 1 ]]; then
+    C_RESET='\033[0m'
+    C_BOLD='\033[1m'
+    C_CYAN='\033[36m'
+    C_BLUE='\033[34m'
+    C_GREEN='\033[32m'
+    C_YELLOW='\033[33m'
+    C_RED='\033[31m'
+    C_GRAY='\033[90m'
+else
+    C_RESET=''
+    C_BOLD=''
+    C_CYAN=''
+    C_BLUE=''
+    C_GREEN=''
+    C_YELLOW=''
+    C_RED=''
+    C_GRAY=''
+fi
 
-log() {
-    echo "[信息] $*"
+info()    { echo -e "${C_CYAN}[信息]${C_RESET} $*"; }
+success() { echo -e "${C_GREEN}[成功]${C_RESET} $*"; }
+warn()    { echo -e "${C_YELLOW}[提醒]${C_RESET} $*"; }
+error()   { echo -e "${C_RED}[错误]${C_RESET} $*" >&2; }
+
+line() {
+    echo -e "${C_GRAY}------------------------------------------------------------${C_RESET}"
 }
 
-warn() {
-    echo "[提醒] $*" >&2
+pause() {
+    echo
+    read -r -p "按 Enter 键返回菜单..." _
 }
 
-err() {
-    echo "[错误] $*" >&2
-}
+# -------------------- 基础检查 --------------------
 
-die() {
-    err "$*"
-    exit 1
-}
-
-need_root() {
-    [[ "$(id -u)" -eq 0 ]] || die "请使用 root 用户运行。"
+check_root() {
+    if [[ "${EUID}" -ne 0 ]]; then
+        error "请使用 root 权限运行此脚本。"
+        exit 1
+    fi
 }
 
 check_systemd() {
-    command -v systemctl >/dev/null 2>&1 &&
-        [[ -d /run/systemd/system ]]
-}
-
-set_timezone() {
-    log "设置时区：${TZ_TARGET}"
-
-    if ! [[ -f "/usr/share/zoneinfo/${TZ_TARGET}" ]]; then
-        warn "时区不存在：${TZ_TARGET}"
+    if ! command -v systemctl >/dev/null 2>&1; then
+        error "当前系统没有 systemctl，无法配置永久自动校时。"
         return 1
     fi
 
-    if command -v timedatectl >/dev/null 2>&1 &&
-       timedatectl set-timezone "$TZ_TARGET" 2>/dev/null; then
-        log "时区设置成功。"
-        return 0
-    fi
-
-    if ln -sf "/usr/share/zoneinfo/${TZ_TARGET}" /etc/localtime; then
-        echo "$TZ_TARGET" > /etc/timezone
-        log "已通过 /etc/localtime 设置时区。"
-        return 0
-    fi
-
-    warn "时区设置失败。"
-    return 1
-}
-
-install_chrony() {
-    local output
-    local update_rc=0
-    local install_rc=0
-
-    output="$(mktemp /var/tmp/fix-time-install.XXXXXX)" || {
-        warn "无法创建安装日志。"
-        return 1
-    }
-
-    log "检查 chrony 软件包..."
-
-    if command -v chronyd >/dev/null 2>&1; then
-        rm -f "$output"
-        log "检测到 chrony 已安装。"
-        return 0
-    fi
-
-    if command -v apt-get >/dev/null 2>&1; then
-
-        log "使用 APT 安装 chrony..."
-
-        export DEBIAN_FRONTEND=noninteractive
-
-        if ! apt-get update >>"$output" 2>&1; then
-            update_rc=1
-            warn "APT 软件源更新失败，仍尝试使用现有软件包索引安装。"
-        fi
-
-        if apt-get install -y chrony >>"$output" 2>&1; then
-            install_rc=0
-        else
-            install_rc=1
-        fi
-
-    elif command -v dnf >/dev/null 2>&1; then
-
-        log "使用 DNF 安装 chrony..."
-
-        if dnf install -y chrony >>"$output" 2>&1; then
-            install_rc=0
-        else
-            install_rc=1
-        fi
-
-    elif command -v yum >/dev/null 2>&1; then
-
-        log "使用 YUM 安装 chrony..."
-
-        if yum install -y chrony >>"$output" 2>&1; then
-            install_rc=0
-        else
-            install_rc=1
-        fi
-
-    else
-        warn "未找到支持的包管理器。"
-        rm -f "$output"
+    if [[ ! -d /run/systemd/system ]]; then
+        error "当前环境未运行 systemd，无法配置后台定时任务。"
         return 1
     fi
 
-    if (( install_rc != 0 )); then
-        echo
-        err "chrony 安装失败，最近的错误信息："
-        tail -n 20 "$output" >&2
-        rm -f "$output"
-        return 1
-    fi
-
-    if (( update_rc != 0 )); then
-        warn "软件源更新曾有错误，但 chrony 软件包安装成功。"
-    fi
-
-    rm -f "$output"
-
-    if ! command -v chronyd >/dev/null 2>&1; then
-        warn "安装命令成功，但未找到 chronyd 程序。"
-        return 1
-    fi
-
-    log "chrony 安装成功。"
     return 0
 }
 
-find_chrony_unit() {
-    local unit
+set_timezone() {
+    if command -v timedatectl >/dev/null 2>&1; then
+        timedatectl set-timezone "$TIMEZONE" >/dev/null 2>&1 || true
+    fi
+}
 
-    for unit in chrony.service chronyd.service; do
-        if systemctl show "$unit" \
-            -p LoadState --value 2>/dev/null |
-            grep -qx loaded; then
-            CHRONY_UNIT="$unit"
+show_header() {
+    clear 2>/dev/null || true
+
+    echo
+    echo -e "${C_CYAN}${C_BOLD}  VPS 永久自动校时工具${C_RESET}"
+    echo -e "${C_GRAY}  Version ${SCRIPT_VERSION}${C_RESET}"
+    line
+
+    if command -v timedatectl >/dev/null 2>&1; then
+        echo -e "  系统时区：${C_BOLD}$(timedatectl show -p Timezone --value 2>/dev/null || echo 未知)${C_RESET}"
+    fi
+
+    echo -e "  VPS 当前时间：${C_BOLD}$(date '+%Y-%m-%d %H:%M:%S %Z')${C_RESET}"
+    line
+}
+
+# -------------------- 获取 HTTPS 标准时间 --------------------
+
+get_http_epoch() {
+    local url headers date_value epoch
+
+    local urls=(
+        "https://www.cloudflare.com/"
+        "https://www.google.com/"
+        "https://www.baidu.com/"
+    )
+
+    for url in "${urls[@]}"; do
+        headers=""
+
+        if command -v curl >/dev/null 2>&1; then
+            headers=$(curl -sSI --max-time 8 "$url" 2>/dev/null || true)
+
+            date_value=$(printf '%s\n' "$headers" |
+                awk 'BEGIN{IGNORECASE=1} /^Date:/ {
+                    sub(/^[^:]*:[[:space:]]*/, "");
+                    sub(/\r$/, "");
+                    print;
+                    exit
+                }')
+
+            if [[ -n "$date_value" ]]; then
+                epoch=$(date -u -d "$date_value" +%s 2>/dev/null || true)
+
+                if [[ "$epoch" =~ ^[0-9]+$ ]]; then
+                    echo "$epoch"
+                    return 0
+                fi
+            fi
+        fi
+
+        # curl 不可用或请求失败时，尝试 Python
+        if command -v python3 >/dev/null 2>&1; then
+            epoch=$(python3 - "$url" <<'PY' 2>/dev/null || true
+import sys
+import urllib.request
+import email.utils
+
+url = sys.argv[1]
+try:
+    req = urllib.request.Request(url, method="HEAD")
+    with urllib.request.urlopen(req, timeout=8) as response:
+        value = response.headers.get("Date")
+        if value:
+            dt = email.utils.parsedate_to_datetime(value)
+            print(int(dt.timestamp()))
+except Exception:
+    pass
+PY
+)
+
+            if [[ "$epoch" =~ ^[0-9]+$ ]]; then
+                echo "$epoch"
+                return 0
+            fi
+        fi
+    done
+
+    return 1
+}
+
+# -------------------- 时间偏差显示 --------------------
+
+show_time_difference() {
+    local reference="$1"
+    local local_time="$2"
+    local difference
+    local absolute
+
+    difference=$((reference - local_time))
+    absolute=${difference#-}
+
+    echo
+    line
+    echo -e "${C_BOLD}  时间偏差检测${C_RESET}"
+    line
+
+    echo "  VPS 当前时间：$(date -d "@$local_time" '+%Y-%m-%d %H:%M:%S')"
+    echo "  参考标准时间：$(date -d "@$reference" '+%Y-%m-%d %H:%M:%S UTC')"
+
+    if (( difference > 0 )); then
+        echo -e "  检测结果：${C_YELLOW}VPS 时间慢了 ${absolute} 秒${C_RESET}"
+    elif (( difference < 0 )); then
+        echo -e "  检测结果：${C_YELLOW}VPS 时间快了 ${absolute} 秒${C_RESET}"
+    else
+        echo -e "  检测结果：${C_GREEN}VPS 时间与参考时间一致${C_RESET}"
+    fi
+
+    line
+}
+
+# -------------------- chrony 状态检测 --------------------
+
+get_chrony_service() {
+    local service
+
+    for service in chrony.service chronyd.service; do
+        if systemctl list-unit-files "$service" --no-legend 2>/dev/null |
+            grep -q "$service"; then
+            echo "$service"
             return 0
         fi
     done
@@ -192,200 +209,184 @@ find_chrony_unit() {
 }
 
 chrony_is_synced() {
-    local tracking
-    local sources
-
     command -v chronyc >/dev/null 2>&1 || return 1
-    [[ -n "$CHRONY_UNIT" ]] || return 1
 
-    systemctl is-active --quiet "$CHRONY_UNIT" || return 1
+    local tracking leap reference stratum sources
 
-    tracking="$(chronyc tracking 2>/dev/null)" || return 1
+    tracking=$(chronyc tracking 2>/dev/null) || return 1
 
-    # 必须存在有效参考时间源。
-    echo "$tracking" | grep -q '^Reference ID[[:space:]]*:[[:space:]]*00000000' &&
-        return 1
+    leap=$(printf '%s\n' "$tracking" |
+        awk -F: '/Leap status/ {
+            sub(/^[[:space:]]*/, "", $2);
+            print $2
+        }')
 
-    echo "$tracking" | grep -q 'Leap status[[:space:]]*:[[:space:]]*Normal' ||
-        return 1
+    reference=$(printf '%s\n' "$tracking" |
+        awk -F: '/Reference ID/ {
+            sub(/^[[:space:]]*/, "", $2);
+            print $2
+        }')
 
-    # 必须有已选中的当前时间源。
-    sources="$(chronyc sources 2>/dev/null)" || return 1
+    stratum=$(printf '%s\n' "$tracking" |
+        awk -F: '/Stratum/ {
+            sub(/^[[:space:]]*/, "", $2);
+            print $2
+        }')
 
-    echo "$sources" | grep -Eq '^[=^#]\*[[:space:]]' ||
-        return 1
+    [[ "$leap" == "Normal" ]] || return 1
+    [[ -n "$reference" && "$reference" != "00000000" ]] || return 1
+    [[ "$stratum" =~ ^[0-9]+$ ]] || return 1
+    (( stratum > 0 )) || return 1
 
-    return 0
+    sources=$(chronyc sources 2>/dev/null) || return 1
+
+    printf '%s\n' "$sources" |
+        awk '$1 ~ /\*/ {found=1} END {exit !found}'
 }
 
-enable_chrony() {
-    log "检查 chrony 服务单元..."
+# -------------------- 安装 chrony --------------------
 
-    if ! find_chrony_unit; then
-        warn "未找到 chrony.service 或 chronyd.service。"
-        return 1
-    fi
-
-    log "检测到服务：${CHRONY_UNIT}"
-    log "设置 chrony 开机启动..."
-
-    if ! systemctl enable "$CHRONY_UNIT" 2>&1; then
-        warn "chrony 开机启动设置失败。"
-        return 1
-    fi
-
-    log "启动 chrony..."
-
-    if ! systemctl restart "$CHRONY_UNIT" 2>&1; then
-        warn "chrony 服务启动失败。"
-        return 1
-    fi
-
-    sleep 2
-
-    if ! systemctl is-active --quiet "$CHRONY_UNIT"; then
-        warn "chrony 服务未处于 active 状态。"
-        return 1
-    fi
-
-    CHRONY_RUNNING=1
+install_chrony() {
+    info "正在检查 chrony 时间同步服务..."
 
     if command -v chronyc >/dev/null 2>&1; then
-        log "尝试立即进行首次时间校准..."
-        chronyc -a makestep >/dev/null 2>&1 || \
-            warn "立即校时暂未成功，chrony 将继续后台尝试。"
+        success "检测到 chrony 已安装。"
+        return 0
     fi
 
-    log "chrony 服务已启动并设置为开机自动运行。"
+    info "系统尚未安装 chrony，准备安装..."
 
+    if command -v apt-get >/dev/null 2>&1; then
+        export DEBIAN_FRONTEND=noninteractive
+        apt-get update -qq || warn "软件源更新失败，将继续尝试安装。"
+        apt-get install -y chrony
+    elif command -v dnf >/dev/null 2>&1; then
+        dnf install -y chrony
+    elif command -v yum >/dev/null 2>&1; then
+        yum install -y chrony
+    elif command -v apk >/dev/null 2>&1; then
+        apk add chrony
+    else
+        error "无法识别当前系统的软件包管理器。"
+        return 1
+    fi
+
+    command -v chronyc >/dev/null 2>&1 || {
+        error "chrony 安装后仍无法找到 chronyc。"
+        return 1
+    }
+
+    success "chrony 安装完成。"
     return 0
 }
 
-disable_chrony() {
-    local unit
+start_chrony() {
+    local service
 
-    for unit in chrony.service chronyd.service; do
-        if systemctl show "$unit" \
-            -p LoadState --value 2>/dev/null |
-            grep -qx loaded; then
-            systemctl disable --now "$unit" >/dev/null 2>&1 || true
+    service=$(get_chrony_service 2>/dev/null || true)
+
+    if [[ -z "$service" ]]; then
+        if systemctl list-unit-files chrony.service --no-legend 2>/dev/null |
+            grep -q chrony; then
+            service="chrony.service"
+        elif systemctl list-unit-files chronyd.service --no-legend 2>/dev/null |
+            grep -q chronyd; then
+            service="chronyd.service"
+        else
+            error "找不到 chrony systemd 服务。"
+            return 1
         fi
-    done
+    fi
+
+    if ! systemctl enable --now "$service" >/dev/null 2>&1; then
+        error "chrony 服务启动或设置开机启动失败。"
+        return 1
+    fi
+
+    success "chrony 服务已启动，并设置为开机启动。"
+    return 0
 }
 
-create_http_sync_script() {
-    log "创建 HTTPS Date 备用校时程序..."
+wait_chrony_sync() {
+    local i
 
-    mkdir -p /usr/local/sbin /var/lib/fix-time-http || return 1
+    info "正在等待 NTP 首次同步，最多等待 30 秒..."
 
-    cat > "$HTTP_SYNC_SCRIPT" <<'SYNC_SCRIPT'
+    for i in {1..6}; do
+        if chrony_is_synced; then
+            success "chrony 已完成 NTP 同步。"
+            return 0
+        fi
+
+        sleep 5
+    done
+
+    warn "chrony 服务已运行，但暂未完成 NTP 同步。"
+    warn "将启用 HTTPS Date 备用校时，chrony 会继续在后台尝试同步。"
+    return 1
+}
+
+# -------------------- 安装 HTTP 备用校时 --------------------
+
+install_http_fallback() {
+    info "正在配置 HTTPS Date 备用校时..."
+
+    mkdir -p "$HTTP_DIR" || return 1
+
+    cat > "$HTTP_HELPER" <<'HELPER'
 #!/usr/bin/env bash
-
 set -u
 
-STATE="/var/lib/fix-time-http/last-success"
-NORMAL_INTERVAL=43200
+STATE_DIR="/var/lib/fix-time-http"
+LAST_SUCCESS="$STATE_DIR/last-success"
 
-log() {
-    echo "[fix-time-http] $*"
-    logger -t fix-time-http "$*" 2>/dev/null || true
-}
+mkdir -p "$STATE_DIR" || exit 1
 
-chrony_is_synced() {
-    local unit=""
-    local tracking=""
-    local sources=""
+# NTP 已经同步时，不再修改系统时间。
+if command -v chronyc >/dev/null 2>&1; then
+    tracking=$(chronyc tracking 2>/dev/null || true)
 
-    command -v chronyc >/dev/null 2>&1 || return 1
+    leap=$(printf '%s\n' "$tracking" |
+        awk -F: '/Leap status/ {
+            sub(/^[[:space:]]*/, "", $2);
+            print $2
+        }')
 
-    for candidate in chrony.service chronyd.service; do
-        if systemctl show "$candidate" \
-            -p LoadState --value 2>/dev/null |
-            grep -qx loaded; then
-            unit="$candidate"
-            break
-        fi
-    done
+    reference=$(printf '%s\n' "$tracking" |
+        awk -F: '/Reference ID/ {
+            sub(/^[[:space:]]*/, "", $2);
+            print $2
+        }')
 
-    [[ -n "$unit" ]] || return 1
-    systemctl is-active --quiet "$unit" || return 1
+    stratum=$(printf '%s\n' "$tracking" |
+        awk -F: '/Stratum/ {
+            sub(/^[[:space:]]*/, "", $2);
+            print $2
+        }')
 
-    tracking="$(chronyc tracking 2>/dev/null)" || return 1
+    sources=$(chronyc sources 2>/dev/null || true)
 
-    echo "$tracking" | grep -q '^Reference ID[[:space:]]*:[[:space:]]*00000000' &&
-        return 1
-
-    echo "$tracking" | grep -q 'Leap status[[:space:]]*:[[:space:]]*Normal' ||
-        return 1
-
-    sources="$(chronyc sources 2>/dev/null)" || return 1
-
-    echo "$sources" | grep -Eq '^[=^#]\*[[:space:]]' ||
-        return 1
-
-    return 0
-}
-
-get_http_epoch() {
-    local url="$1"
-    local header=""
-    local epoch=""
-
-    if command -v curl >/dev/null 2>&1; then
-        header="$(
-            curl -fsSI \
-                --connect-timeout 8 \
-                --max-time 12 \
-                "$url" 2>/dev/null |
-            awk 'tolower($1) == "date:" {
-                sub(/\r$/, "")
-                sub(/^[^:]*:[[:space:]]*/, "")
-                print
-                exit
-            }'
-        )"
+    if [[ "$leap" == "Normal" &&
+          -n "$reference" &&
+          "$reference" != "00000000" &&
+          "$stratum" =~ ^[0-9]+$ ]] &&
+       (( stratum > 0 )) &&
+       printf '%s\n' "$sources" | awk '$1 ~ /\*/ {found=1} END {exit !found}'; then
+        exit 0
     fi
+fi
 
-    if [[ -n "$header" ]]; then
-        epoch="$(date -u -d "$header" +%s 2>/dev/null || true)"
+# 成功校时后 12 小时内不重复请求。
+now=$(date +%s)
+if [[ -f "$LAST_SUCCESS" ]]; then
+    last=$(cat "$LAST_SUCCESS" 2>/dev/null || echo 0)
+    if [[ "$last" =~ ^[0-9]+$ ]] && (( now - last < 43200 )); then
+        exit 0
     fi
+fi
 
-    if ! [[ "$epoch" =~ ^[0-9]+$ ]] &&
-       command -v python3 >/dev/null 2>&1; then
-
-        epoch="$(
-            python3 -c '
-import sys
-import urllib.request
-import email.utils
-
-url = sys.argv[1]
-req = urllib.request.Request(url, method="HEAD")
-
-try:
-    with urllib.request.urlopen(req, timeout=12) as r:
-        value = r.headers.get("Date")
-        if value:
-            dt = email.utils.parsedate_to_datetime(value)
-            print(int(dt.timestamp()))
-except Exception:
-    pass
-' "$url" 2>/dev/null
-        )"
-    fi
-
-    [[ "$epoch" =~ ^[0-9]+$ ]] || return 1
-    (( epoch > 1700000000 )) || return 1
-
-    printf '%s\n' "$epoch"
-}
-
-sync_time() {
-    local last_success=0
-    local now=0
-    local epoch=""
-    local source=""
-    local url
+get_epoch() {
+    local url headers value epoch
 
     local urls=(
         "https://www.cloudflare.com/"
@@ -393,95 +394,81 @@ sync_time() {
         "https://www.baidu.com/"
     )
 
-    # chrony 已经同步成功时，不允许 HTTP 再修改系统时间。
-    if chrony_is_synced; then
-        log "检测到 chrony 已经完成 NTP 同步。"
-        log "跳过 HTTP 校时，由 chrony 继续负责时间同步。"
-        return 0
-    fi
-
-    now="$(date +%s)"
-
-    if [[ -s "$STATE" ]]; then
-        read -r last_success < "$STATE" || true
-    fi
-
-    if [[ "$last_success" =~ ^[0-9]+$ ]] &&
-       (( last_success > 0 && now >= last_success )) &&
-       (( now - last_success < NORMAL_INTERVAL )); then
-
-        log "距离上次成功 HTTP 校时未满 12 小时，本次跳过。"
-        return 0
-    fi
-
-    log "chrony 尚未同步，开始 HTTPS Date 备用校时。"
-
     for url in "${urls[@]}"; do
-        log "尝试时间源：${url}"
+        if command -v curl >/dev/null 2>&1; then
+            headers=$(curl -sSI --max-time 8 "$url" 2>/dev/null || true)
 
-        epoch="$(get_http_epoch "$url" 2>/dev/null || true)"
+            value=$(printf '%s\n' "$headers" |
+                awk 'BEGIN{IGNORECASE=1} /^Date:/ {
+                    sub(/^[^:]*:[[:space:]]*/, "");
+                    sub(/\r$/, "");
+                    print;
+                    exit
+                }')
 
-        if [[ "$epoch" =~ ^[0-9]+$ ]]; then
-            source="$url"
-            break
+            if [[ -n "$value" ]]; then
+                epoch=$(date -u -d "$value" +%s 2>/dev/null || true)
+                if [[ "$epoch" =~ ^[0-9]+$ ]]; then
+                    echo "$epoch"
+                    return 0
+                fi
+            fi
         fi
 
-        log "时间源获取失败：${url}"
+        if command -v python3 >/dev/null 2>&1; then
+            epoch=$(python3 - "$url" <<'PY' 2>/dev/null || true
+import sys
+import urllib.request
+import email.utils
+
+try:
+    req = urllib.request.Request(sys.argv[1], method="HEAD")
+    with urllib.request.urlopen(req, timeout=8) as response:
+        value = response.headers.get("Date")
+        if value:
+            print(int(email.utils.parsedate_to_datetime(value).timestamp()))
+except Exception:
+    pass
+PY
+)
+            if [[ "$epoch" =~ ^[0-9]+$ ]]; then
+                echo "$epoch"
+                return 0
+            fi
+        fi
     done
 
-    if [[ -z "$epoch" ]]; then
-        log "所有 HTTPS 时间源均不可用，本次校时失败。"
-        return 1
-    fi
-
-    log "获取时间成功：$(date -u -d "@${epoch}" '+%Y-%m-%d %H:%M:%S UTC')"
-
-    if ! date -u -s "@${epoch}" >/dev/null 2>&1; then
-        log "修改系统时间失败，可能缺少 CAP_SYS_TIME 权限。"
-        return 1
-    fi
-
-    mkdir -p "$(dirname "$STATE")" || return 1
-
-    now="$(date +%s)"
-    printf '%s\n' "$now" > "${STATE}.tmp" || return 1
-    mv -f "${STATE}.tmp" "$STATE" || return 1
-
-    if command -v hwclock >/dev/null 2>&1; then
-        hwclock --systohc >/dev/null 2>&1 || \
-            log "RTC 写入失败，不影响本次系统时间校准。"
-    fi
-
-    log "HTTP Date 校时成功。"
-    log "时间来源：${source}"
-    log "当前时间：$(date '+%Y-%m-%d %H:%M:%S %Z')"
-
-    return 0
+    return 1
 }
 
-sync_time
-SYNC_SCRIPT
+epoch=$(get_epoch) || exit 1
 
-    chmod 755 "$HTTP_SYNC_SCRIPT"
-}
+date -u -s "@$epoch" >/dev/null 2>&1 || exit 1
 
-create_http_systemd_units() {
-    log "创建 HTTP 备用校时服务..."
+if command -v hwclock >/dev/null 2>&1; then
+    hwclock --systohc >/dev/null 2>&1 || true
+fi
 
-    cat > "$HTTP_SERVICE" <<'SERVICE'
+date +%s > "$LAST_SUCCESS"
+exit 0
+HELPER
+
+    chmod 755 "$HTTP_HELPER" || return 1
+
+    cat > "$HTTP_SERVICE" <<EOF
 [Unit]
-Description=HTTPS Date Automatic Time Synchronization
-Wants=network-online.target
+Description=HTTPS Date Backup Time Synchronization
 After=network-online.target
+Wants=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/sbin/fix-time-http-sync
-SERVICE
+ExecStart=$HTTP_HELPER
+EOF
 
-    cat > "$HTTP_TIMER" <<'TIMER'
+    cat > "$HTTP_TIMER" <<'EOF'
 [Unit]
-Description=HTTPS Date Automatic Time Synchronization Timer
+Description=HTTPS Date Backup Time Synchronization Timer
 
 [Timer]
 OnBootSec=2min
@@ -491,223 +478,285 @@ Unit=fix-time-http.service
 
 [Install]
 WantedBy=timers.target
-TIMER
-
-    chmod 644 "$HTTP_SERVICE" "$HTTP_TIMER"
+EOF
 
     systemctl daemon-reload || return 1
 
-    log "启用 HTTP 备用校时定时器..."
+    systemctl enable --now fix-time-http.timer || return 1
 
-    if ! systemctl enable --now fix-time-http.timer; then
-        warn "HTTP 备用校时定时器启用失败。"
-        return 1
-    fi
-
-    HTTP_ENABLED=1
-
-    log "HTTP 备用校时定时器已启用。"
-    log "正常校时：每 12 小时。"
-    log "失败重试：每 15 分钟。"
-    log "开机首次检查：2 分钟后。"
-
+    success "HTTPS Date 备用校时已启用。"
     return 0
 }
 
-run_first_http_sync() {
-    log "立即执行首次 HTTP Date 校时..."
+# -------------------- 显示永久校时状态 --------------------
 
-    if systemctl start fix-time-http.service; then
-        log "首次备用校时任务执行完毕。"
+show_permanent_status() {
+    local service
+    service=$(get_chrony_service 2>/dev/null || true)
+
+    echo
+    line
+    echo -e "${C_BOLD}  永久自动校时状态${C_RESET}"
+    line
+
+    if [[ -n "$service" ]] && systemctl is-active --quiet "$service"; then
+        echo -e "  chrony 服务：${C_GREEN}运行中${C_RESET}"
     else
-        warn "首次备用校时未成功，后续定时器将自动重试。"
+        echo -e "  chrony 服务：${C_YELLOW}未运行${C_RESET}"
     fi
+
+    if [[ -n "$service" ]] && systemctl is-enabled --quiet "$service"; then
+        echo -e "  开机启动：${C_GREEN}已启用${C_RESET}"
+    else
+        echo -e "  开机启动：${C_YELLOW}未启用${C_RESET}"
+    fi
+
+    if chrony_is_synced; then
+        echo -e "  NTP 同步：${C_GREEN}已完成${C_RESET}"
+        echo "  当前模式：chrony / NTP"
+    else
+        echo -e "  NTP 同步：${C_YELLOW}尚未完成${C_RESET}"
+
+        if systemctl is-active --quiet fix-time-http.timer; then
+            echo -e "  HTTP 备用：${C_GREEN}已启用${C_RESET}"
+            echo "  当前模式：chrony + HTTPS Date 双重保障"
+        else
+            echo -e "  HTTP 备用：${C_RED}未启用${C_RESET}"
+        fi
+    fi
+
+    echo
+    echo "  HTTP 检查：每 15 分钟执行一次"
+    echo "  正常校时：距离上次成功满 12 小时才执行"
+    echo "  失败重试：下一轮 15 分钟后再次尝试"
+    echo "  NTP 恢复：HTTP 自动停止修改系统时间"
+    line
 }
 
-sync_rtc() {
+# -------------------- 选项 1：永久自动校时 --------------------
+
+install_permanent_sync() {
+    show_header
+
+    echo -e "${C_BOLD}  安装永久自动校时${C_RESET}"
+    line
+
+    info "将优先使用 chrony / NTP。"
+    info "NTP 暂时不可用时，自动启用 HTTPS Date 备用校时。"
+    echo
+
+    local reference local_time
+    reference=$(get_http_epoch) || {
+        warn "暂时无法获取 HTTPS 参考时间，仍将继续配置 NTP。"
+        reference=""
+    }
+
+    local_time=$(date +%s)
+
+    if [[ -n "$reference" ]]; then
+        show_time_difference "$reference" "$local_time"
+    fi
+
+    set_timezone
+
+    if ! check_systemd; then
+        pause
+        return
+    fi
+
+    if install_chrony && start_chrony; then
+        if wait_chrony_sync; then
+            # 即使 NTP 当前正常，也保留 HTTP 备用监测。
+            install_http_fallback || warn "HTTP 备用校时配置失败。"
+        else
+            install_http_fallback || {
+                error "HTTP 备用校时配置失败。"
+                pause
+                return
+            }
+
+            info "正在执行首次 HTTP 备用校时..."
+            "$HTTP_HELPER" || warn "首次 HTTP 校时未成功，后台会继续重试。"
+        fi
+    else
+        warn "chrony 无法正常安装或启动，将使用 HTTPS Date 备用校时。"
+
+        # chrony 启动失败时停止其自动启动，避免留下无效服务。
+        systemctl disable --now chrony.service >/dev/null 2>&1 || true
+        systemctl disable --now chronyd.service >/dev/null 2>&1 || true
+
+        if ! install_http_fallback; then
+            error "HTTP 备用校时配置失败。"
+            pause
+            return
+        fi
+
+        info "正在执行首次 HTTP 校时..."
+        "$HTTP_HELPER" || warn "首次 HTTP 校时未成功，后台会继续重试。"
+    fi
+
+    show_permanent_status
+
+    success "永久自动校时配置流程已完成。"
+    echo
+    warn "注意：HTTP Date 是备用时间来源，精度通常低于 NTP。"
+    pause
+}
+
+# -------------------- 选项 2：取消永久自动校时 --------------------
+
+cancel_permanent_sync() {
+    show_header
+
+    echo -e "${C_BOLD}  取消永久自动校时${C_RESET}"
+    line
+
+    warn "此操作将停止并删除本工具配置的 HTTP 备用校时。"
+    warn "同时停止并禁用 chrony / chronyd 服务。"
+    echo
+    warn "如果 chrony 原本由其他程序或服务使用，也会受到影响。"
+    echo
+
+    read -r -p "确认取消永久自动校时？[y/N]：" answer
+
+    case "$answer" in
+        y|Y|yes|YES)
+            ;;
+        *)
+            info "已取消操作，没有修改系统配置。"
+            pause
+            return
+            ;;
+    esac
+
+    info "正在停止 HTTP 备用定时器..."
+    systemctl disable --now fix-time-http.timer >/dev/null 2>&1 || true
+    systemctl stop fix-time-http.service >/dev/null 2>&1 || true
+
+    info "正在删除 HTTP 备用校时文件..."
+    rm -f "$HTTP_TIMER" "$HTTP_SERVICE" "$HTTP_HELPER"
+    rm -rf "$HTTP_DIR"
+
+    info "正在停止并禁用 chrony..."
+    systemctl disable --now chrony.service >/dev/null 2>&1 || true
+    systemctl disable --now chronyd.service >/dev/null 2>&1 || true
+
+    systemctl daemon-reload
+    systemctl reset-failed >/dev/null 2>&1 || true
+
+    line
+    success "永久自动校时已取消。"
+    echo "  HTTP 备用定时器：已删除"
+    echo "  HTTP 校时程序：已删除"
+    echo "  chrony 自动启动：已禁用"
+    echo
+    warn "chrony 软件包没有卸载。"
+    warn "系统时区没有修改。"
+    line
+
+    pause
+}
+
+# -------------------- 选项 3：立即校准一次 --------------------
+
+one_time_sync() {
+    show_header
+
+    echo -e "${C_BOLD}  立即校准一次时间${C_RESET}"
+    line
+
+    info "本操作只校准当前系统时间。"
+    info "不会安装定时任务，也不会启用后台自动校时。"
+    echo
+
+    set_timezone
+
+    local reference local_time
+
+    info "正在获取 HTTPS 标准时间..."
+
+    reference=$(get_http_epoch) || {
+        error "无法从时间服务器获取标准时间。"
+        warn "请检查 VPS 网络、DNS 或 HTTPS 连接。"
+        pause
+        return
+    }
+
+    local_time=$(date +%s)
+    show_time_difference "$reference" "$local_time"
+
+    info "正在校准系统时间..."
+
+    if ! date -u -s "@$reference" >/dev/null 2>&1; then
+        error "系统时间校准失败。"
+        warn "请确认当前环境允许修改系统时间。"
+        pause
+        return
+    fi
+
     if command -v hwclock >/dev/null 2>&1; then
-        hwclock --systohc >/dev/null 2>&1 || \
-            warn "RTC 硬件时钟写入失败，不影响系统持续校时。"
+        hwclock --systohc >/dev/null 2>&1 || true
     fi
+
+    echo
+    line
+    success "本次时间校准成功。"
+    echo "  校准后时间：$(date '+%Y-%m-%d %H:%M:%S %Z')"
+    echo
+    echo -e "  后台自动校时：${C_GRAY}未启用${C_RESET}"
+    echo -e "  定时任务：${C_GRAY}未创建${C_RESET}"
+    line
+
+    pause
 }
 
-show_chrony_status() {
-    echo
-    echo "---------- chrony / NTP 同步状态 ----------"
+# -------------------- 主菜单 --------------------
 
-    chronyc tracking 2>/dev/null || true
+main_menu() {
+    while true; do
+        show_header
 
-    echo
-    chronyc sources -v 2>/dev/null || true
-}
-
-show_final_status() {
-    echo
-    echo "=================================================="
-    echo "             VPS 永久自动校时工具"
-    echo "=================================================="
-
-    echo "脚本版本：${SCRIPT_VERSION}"
-    echo "时区：${TZ_TARGET}"
-    echo "当前时间：$(date '+%Y-%m-%d %H:%M:%S %Z')"
-    echo
-
-    if (( CHRONY_RUNNING == 1 )); then
-        echo "chrony 服务：运行中"
-        echo "chrony 开机启动：$(systemctl is-enabled "$CHRONY_UNIT" 2>/dev/null || echo 未启用)"
-
-        if chrony_is_synced; then
-            CHRONY_SYNCED=1
-        else
-            CHRONY_SYNCED=0
-        fi
-    else
-        echo "chrony 服务：不可用"
-        CHRONY_SYNCED=0
-    fi
-
-    echo
-
-    if (( CHRONY_SYNCED == 1 )); then
-        echo "最终校时模式：chrony / NTP 持续自动同步"
-        echo "NTP 同步状态：已同步"
-        echo "HTTP 备用定时器：已启用监测，chrony 正常时不修改时间"
-
-    elif (( CHRONY_RUNNING == 1 && HTTP_ENABLED == 1 )); then
-        echo "最终校时模式：chrony + HTTPS Date 双重保障"
-        echo "chrony 状态：服务运行中，尚未完成 NTP 同步"
-        echo "HTTP 备用状态：已启用"
-        echo "正常校时：每 12 小时"
-        echo "失败重试：每 15 分钟"
-        echo "chrony 恢复同步后：HTTP 自动停止修改系统时间"
-
-    elif (( HTTP_ENABLED == 1 )); then
-        echo "最终校时模式：HTTPS Date 定时自动校时"
-        echo "chrony 状态：不可用"
-        echo "正常校时：每 12 小时"
-        echo "失败重试：每 15 分钟"
-
-    else
-        echo "最终校时模式：未成功建立"
-        echo "请检查 systemd、时间源和系统权限。"
-    fi
-
-    if (( HTTP_ENABLED == 1 )); then
+        echo -e "${C_BOLD}  请选择操作${C_RESET}"
         echo
-        echo "---------- HTTP 备用定时器 ----------"
-        echo "开机启动：$(systemctl is-enabled fix-time-http.timer 2>/dev/null || echo 未启用)"
-        echo "运行状态：$(systemctl is-active fix-time-http.timer 2>/dev/null || echo 未运行)"
-        systemctl list-timers fix-time-http.timer --no-pager 2>/dev/null || true
+        echo -e "  ${C_GREEN}1.${C_RESET} 安装并启用永久自动校时"
+        echo -e "     ${C_GRAY}NTP 优先，HTTPS Date 备用，开机自动运行${C_RESET}"
+        echo
+        echo -e "  ${C_YELLOW}2.${C_RESET} 取消永久自动校时"
+        echo -e "     ${C_GRAY}停止并删除后台自动校时配置${C_RESET}"
+        echo
+        echo -e "  ${C_CYAN}3.${C_RESET} 只立即校准一次时间"
+        echo -e "     ${C_GRAY}仅校准当前时间，不启用后台自动校时${C_RESET}"
+        echo
+        echo -e "  ${C_GRAY}0. 退出${C_RESET}"
+        echo
+        line
 
-        if [[ -s "$HTTP_STATE" ]]; then
-            local last=""
-            read -r last < "$HTTP_STATE" || true
+        read -r -p "请输入选项 [0-3]：" choice
 
-            if [[ "${last:-}" =~ ^[0-9]+$ ]]; then
-                echo "上次成功 HTTP 校时：$(date -d "@${last}" '+%Y-%m-%d %H:%M:%S %Z')"
-            fi
-        else
-            echo "上次成功 HTTP 校时：暂无记录"
-        fi
-    fi
-
-    if (( CHRONY_RUNNING == 1 )); then
-        show_chrony_status
-    fi
-
-    echo
-    echo "说明：服务 active 不等于 NTP 已经同步成功。"
-
-    if (( CHRONY_SYNCED == 0 )); then
-        warn "目前尚未确认 chrony 完成 NTP 同步。"
-    fi
-
-    warn "如果 VPS 是受限容器且没有 CAP_SYS_TIME，"
-    warn "容器内可能无法修改系统时间，需要在宿主机配置。"
-
-    echo "=================================================="
+        case "$choice" in
+            1)
+                install_permanent_sync
+                ;;
+            2)
+                cancel_permanent_sync
+                ;;
+            3)
+                one_time_sync
+                ;;
+            0)
+                echo
+                info "已退出。"
+                exit 0
+                ;;
+            *)
+                error "无效选项，请输入 0、1、2 或 3。"
+                sleep 1
+                ;;
+        esac
+    done
 }
 
-main() {
-    echo
-    echo "=================================================="
-    echo "             VPS 永久自动校时工具"
-    echo "=================================================="
-    echo
+# -------------------- 程序入口 --------------------
 
-    need_root
-
-    check_systemd ||
-        die "当前系统没有运行 systemd，无法配置开机自动校时。"
-
-    set_timezone ||
-        warn "时区设置未成功，继续尝试配置校时。"
-
-    echo
-    log "第一优先级：尝试配置 chrony / NTP。"
-    echo
-
-    if install_chrony && enable_chrony; then
-
-        CHRONY_INSTALLED=1
-        CHRONY_RUNNING=1
-
-        if chrony_is_synced; then
-            CHRONY_SYNCED=1
-            log "chrony 已经完成 NTP 同步。"
-        else
-            CHRONY_SYNCED=0
-            warn "chrony 服务已经运行，但尚未完成 NTP 同步。"
-            warn "保留 chrony 后台重试，同时启用 HTTP 备用校时。"
-        fi
-
-        # chrony 成功同步后不需要 HTTP 备用。
-        # 未同步时则保留 chrony，并启用 HTTP 备用。
-        if (( CHRONY_SYNCED == 0 )); then
-
-            create_http_sync_script ||
-                die "创建 HTTP 校时程序失败。"
-
-            create_http_systemd_units ||
-                die "创建或启用 HTTP 定时服务失败。"
-
-            run_first_http_sync
-
-        else
-
-            systemctl disable --now fix-time-http.timer \
-                >/dev/null 2>&1 || true
-
-            log "chrony 已同步，关闭 HTTP 备用定时器。"
-
-        fi
-
-    else
-
-        warn "chrony 安装或启动失败。"
-        warn "切换到 HTTPS Date 备用校时模式。"
-
-        disable_chrony
-
-        CHRONY_RUNNING=0
-        CHRONY_SYNCED=0
-
-        create_http_sync_script ||
-            die "创建 HTTP 校时程序失败。"
-
-        create_http_systemd_units ||
-            die "创建或启用 HTTP 定时服务失败。"
-
-        run_first_http_sync
-    fi
-
-    sync_rtc
-
-    show_final_status
-
-    echo
-    log "安装配置流程结束。"
-    echo
-}
-
-main "$@"
+check_root
+main_menu
