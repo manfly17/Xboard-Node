@@ -27,36 +27,45 @@ umask 027
 CLEANUP_LOCK_HELD=0
 SYSCLEAN_WORK=""
 
-# ==================================================
-# 颜色（仅在标准输出为 TTY 时输出转义序列，避免日志文件夹带控制字符）
-# ==================================================
+# 每次输出按当前文件描述符判断，重定向到文件的内容保持纯文本。
+ui_line() {
+    local start='' reset=''
+    if [[ -t 1 && "${TERM:-}" != dumb && -z "${NO_COLOR:-}" ]]; then
+        start=$'\033['"$1"'m'
+        reset=$'\033[0m'
+    fi
+    printf '  %s%s%s%s\n' "$start" "$2" "$reset" "${3-}"
+}
 
-if [[ -t 1 ]]; then
-    RED='\033[31m'
-    GREEN='\033[32m'
-    YELLOW='\033[33m'
-    CYAN='\033[36m'
+ui_rule()    { ui_line 2 '------------------------------------------------------------'; }
+ui_title()   { printf '\n'; ui_line '1;36' "$1" "${2:+    $2}"; ui_rule; }
+ui_section() { ui_line '1;36' "$1" "${2:+    $2}"; }
+ui_field()   { ui_line 1 "$1" "    $2"; }
+info()       { ui_line 36 '[提示]' "  $*"; }
+log()        { ui_line 32 '[成功]' "  $*"; }
+warn()       { ui_line '1;33' '[注意]' "  $*" >&2; }
+err()        { ui_line '1;31' '[错误]' "  $*" >&2; }
 
-    NC='\033[0m'
-else
-    RED='' GREEN='' YELLOW='' CYAN='' NC=''
+ui_item()    { ui_line '1;36' "[$1]" "  $2"; }
+
+# read -p 向标准错误输出。颜色只用于终端中的输入提示。
+UI_PICK='' UI_ASK='' UI_END=''
+if [[ -t 2 && "${TERM:-}" != dumb && -z "${NO_COLOR:-}" ]]; then
+    UI_PICK=$'\033[1;36m'
+    UI_ASK=$'\033[1;33m'
+    UI_END=$'\033[0m'
 fi
-
-log()  { printf '%b[+]%b %s\n' "$GREEN" "$NC" "$*"; }
-warn() { printf '%b[!]%b %s\n' "$YELLOW" "$NC" "$*" >&2; }
-err()  { printf '%b[-]%b %s\n' "$RED" "$NC" "$*" >&2; }
-info() { printf '%b[*]%b %s\n' "$CYAN" "$NC" "$*"; }
 
 pause() {
     echo
-    read -r -p "按回车键返回..." _ || true
+    read -r -p "  ${UI_PICK}按回车键返回${UI_END}  " _ || true
 }
 
 confirm() {
     local answer
     # EOF（非交互管道）时按"取消"处理，避免 set -e 直接终止脚本。
-    if ! read -r -p "${1:-确认执行？} [y/N] " answer; then
-        warn "输入流已结束，按取消处理。"
+    if ! read -r -p "  ${UI_ASK}${1:-确认执行？}${UI_END} [y/N]  " answer; then
+        warn "没有收到输入，已取消本次操作。"
         return 1
     fi
     case "${answer,,}" in
@@ -299,7 +308,7 @@ check_images_unchanged() {
 disk_usage() {
     df -P -h / | awk '
     NR==2 {
-        printf "根分区：已用 %s / 总计 %s，使用率 %s\n", $3, $2, $5
+        printf "  根分区      已用 %s / %s    使用率 %s\n", $3, $2, $5
     }'
 }
 
@@ -368,8 +377,8 @@ import time
 from contextlib import contextmanager
 
 category, days, action = sys.argv[1:]
-labels = {"logs": "历史轮转日志", "temp": "普通临时文件及空目录",
-          "ari": "AriNode 发布目录", "crash": "崩溃报告"}
+labels = {"logs": "历史轮转日志    ", "temp": "临时文件及空目录",
+        "ari": "AriNode 发布目录", "crash": "系统崩溃报告    "}
 roots = {"logs": ["/var/log"], "temp": ["/tmp", "/var/tmp"],
          "ari": ["/var/tmp"], "crash": ["/var/crash"]}
 if category not in roots or days not in ("1", "3", "7") or action not in ("preview", "apply"):
@@ -384,7 +393,7 @@ dirs, plans, candidates, busy = {}, [], {}, set()
 rejected, failed, removed, size = 0, False, 0, 0
 
 def warn(message, path):
-    print("[!] %s %s" % (message, ascii(path)), file=sys.stderr)
+    print("  [注意]  %s %s" % (message, ascii(path)), file=sys.stderr)
 
 def identity(st):
     return st.st_dev, st.st_ino
@@ -595,7 +604,7 @@ try:
             visit(directory, root, mount(directory))
     check_usage()
 except (OSError, ValueError, OverflowError, RecursionError) as exc:
-    sys.exit("[!] %s扫描或占用检查不完整，取消该项。%s" % (labels[category], ascii(str(exc))))
+    sys.exit("  [注意]  %s的扫描或占用检查未完成，已跳过。%s" % (labels[category].strip(), repr(str(exc))))
 
 for plan in plans:
     if any(p in busy for p, _ in plan):
@@ -611,10 +620,9 @@ for plan in plans:
         removed += 1
     except OSError as exc:
         failed = True
-        warn("复核或删除失败，已停止该项。可能已处理部分子项。", plan[-1][0])
+        warn("复核或删除失败，已停止处理此项。部分子项可能已删除。", plan[-1][0])
 state = "候选" if action == "preview" else "已处理"
-print("%s（保留 %s 天）%s %d 项，估算占用 %d B，因占用保留 %d 项。" %
-      (labels[category], days, state, removed, size, rejected))
+print(f"  {labels[category]}  保留 {days} 天  {state} {removed} 项  使用中 {rejected} 项  约 {size:,} B")
 sys.exit(int(failed))
 PYSCAN
 }
@@ -622,7 +630,8 @@ PYSCAN
 show_top_files() {
     local dir="$1" count="${2:-10}" n row
     [[ -d "$dir" && ! -L "$dir" ]] || return 0
-    info "$dir 较大的文件（前 $count 个）"
+    printf '\n'
+    ui_section "$dir 中的大文件" "前 $count 个"
     if [[ ! -x "$(type -P python3)" ]]; then
         # 无 Python 的精简系统沿用 find，只读输出并保留文件名边界。
         if ! timeout -k 3 90 find "$dir" -xdev -type f -printf '%s\t%p\0' |
@@ -795,15 +804,15 @@ execute_reviewed_removal() {
 }
 clean_apt() {
     echo
-    info "清理 APT 下载缓存（保留软件索引及 APT 二进制缓存）..."
+    ui_section "APT 下载缓存" "保留软件索引和二进制缓存"
 
     if apt_is_busy; then
-        warn "检测到 APT/dpkg 正在运行或锁状态无法确认，跳过 APT 缓存清理。"
+        warn "APT 或 dpkg 正忙或锁状态不明，已保留下载缓存。"
         return 1
     fi
 
     if DEBIAN_FRONTEND=noninteractive apt-get -o Dir::Cache::pkgcache= -o Dir::Cache::srcpkgcache= clean </dev/null; then
-        log "APT 下载缓存清理完成（已清除全部可下载软件包缓存）。"
+        log "APT 下载缓存清理完成。"
     else
         warn "APT clean 执行失败。"
         return 1
@@ -812,10 +821,10 @@ clean_apt() {
 
 clean_apt_autoremove_review() {
     local simulation current
-    info "检查 APT 不再需要的依赖。"
+    ui_section "无用依赖" "先模拟，再确认"
     if apt_is_busy; then warn "APT 锁忙或状态不明，本轮跳过。"; return 1; fi
     if ! simulation="$(LC_ALL=C apt-get -s autoremove 2>&1)"; then
-        warn "无法模拟 autoremove。"
+        warn "APT 无法模拟卸载，已保留现有依赖。"
         printf '%s\n' "$simulation" >&2
         return 1
     fi
@@ -825,12 +834,12 @@ clean_apt_autoremove_review() {
     fi
     printf '%s\n' "$simulation"
     if ! review_removals "$simulation"; then
-        warn "计划涉及受保护的软件包或其他动作，已阻止 autoremove。"
+        warn "计划涉及受保护的软件包或其他操作，已取消自动移除。"
         return 0
     fi
     confirm "确认按上述计划卸载依赖？" || { info "已跳过依赖清理。"; return 0; }
     if apt_is_busy || ! current="$(LC_ALL=C apt-get -s autoremove 2>&1)" || [[ "$current" != "$simulation" ]]; then
-        warn "APT 正忙、模拟失败或计划已变化，已取消。"
+        warn "APT 正忙、无法模拟或卸载计划已变化，已取消卸载。"
         return 1
     fi
     execute_reviewed_removal "$current" autoremove || { warn "依赖清理未完成。"; return 1; }
@@ -838,21 +847,18 @@ clean_apt_autoremove_review() {
 }
 
 report_apt_index_policy() {
-    echo
-    info "APT 软件索引保留策略..."
-    log "本版本不删除 /var/lib/apt/lists 中的软件索引，也不触发 apt-get update。"
-    info "避免网络或镜像源异常时清空现有索引，影响后续 apt install / apt upgrade。"
+    printf '\n'
+    info "已保留 /var/lib/apt/lists 中的索引，未执行 apt-get update。"
 }
 
 review_optional_packages() {
     local pkg simulation current_simulation failed=0
     local candidates=(docker-model-plugin docker-buildx-plugin)
 
-    echo
-    echo "========== 可选组件检查 =========="
-    echo "以下组件不是 Docker 核心，也不是 Docker Compose。"
-    echo "是否保留取决于你是否使用 Docker Model Runner 或本地构建镜像。"
-    echo
+    ui_title "Docker 可选插件" "逐项确认"
+    printf '  %s\n' "如需使用 Model Runner 或在本机构建镜像，请保留相应插件。" \
+                  "Docker 核心和 Compose 会保留。"
+    printf '\n'
 
     for pkg in "${candidates[@]}"; do
         local pkg_state rc
@@ -865,17 +871,17 @@ review_optional_packages() {
         fi
 
         case "$pkg" in
-            docker-model-plugin) echo "检测到：$pkg（Docker Model Runner 插件）" ;;
-            docker-buildx-plugin) echo "检测到：$pkg（Docker Buildx，本地构建镜像可能需要）" ;;
+            docker-model-plugin) echo "  $pkg    Docker Model Runner 插件" ;;
+            docker-buildx-plugin) echo "  $pkg    在本机构建镜像时可能需要" ;;
         esac
 
         if apt_is_busy; then
-            warn "检测到 APT/dpkg 正在运行或锁状态无法确认，跳过 $pkg 审核。"
+            warn "APT 或 dpkg 正忙或锁状态不明，已跳过 $pkg。"
             failed=1
             continue
         fi
 
-        if ! confirm "是否考虑卸载 $pkg？"; then
+        if ! confirm "先预览 $pkg 的卸载计划？"; then
             info "保留 $pkg。"
             continue
         fi
@@ -889,14 +895,14 @@ review_optional_packages() {
 
         printf '%s\n' "$simulation"
         if ! review_removals "$simulation" "$pkg"; then
-            warn "计划不只涉及指定插件或没有可核对的删除项，已阻止。"
+            warn "未能确认计划只卸载 $pkg，已取消卸载。"
             failed=1
             continue
         fi
 
-        if confirm "确认仅按上述 APT 计划卸载 $pkg？"; then
+        if confirm "按计划卸载 $pkg 并清除软件包配置？"; then
             if apt_is_busy; then
-                warn "执行前检测到 APT/dpkg 正在运行或锁状态无法确认，取消卸载 $pkg。"
+                warn "APT 或 dpkg 正忙或锁状态不明，已取消卸载 $pkg。"
                 failed=1
                 continue
             fi
@@ -925,10 +931,10 @@ review_optional_packages() {
     done
 
     echo
-    info "已安装的开发组件（仅列出，不自动卸载）："
+    ui_section "已安装的开发组件" "仅列出，不自动卸载"
     dpkg-query -W -f='${binary:Package}\t${Version}\n' \
         'gcc*' 'g++*' 'make' 'linux-headers*' 2>/dev/null || true
-    echo "GCC/G++、内核头文件可能被 DKMS、驱动编译或后续维护任务使用，因此不会自动卸载。"
+    printf '  %s\n' "驱动编译或 DKMS 可能用到 GCC、G++ 和内核头文件。"
     return "$failed"
 }
 
@@ -936,8 +942,8 @@ clean_journal() {
     local days="$1"
 
     echo
-    info "清理 systemd 历史日志..."
-    echo "按时间保留最近 ${days} 天；优先保证保留期，不使用可能提前删除近期日志的总量上限。"
+    ui_section "systemd 历史日志" "保留最近 $days 天"
+    printf '  %s\n' "仅按时间清理，空间占用不会缩短保留期。"
 
     if command -v journalctl >/dev/null 2>&1; then
         if timeout -k 5 180 journalctl --vacuum-time="${days}d"; then
@@ -965,7 +971,8 @@ clean_temp() {
     if [[ " ${retained_categories:-} " == *" crash "* || "${can_scan:-1}" == 0 ]]; then
         exclude+=(--exclude-prefix=/var/crash)
     fi
-    info "按本机 systemd-tmpfiles 规则清理，其保留期由系统配置决定。"
+    printf '\n'
+    ui_section "系统临时文件" "按本机 systemd-tmpfiles 规则处理"
     if timeout -k 5 300 systemd-tmpfiles --clean "${exclude[@]}"; then
         log "系统临时文件检查完成。"
     else
@@ -975,12 +982,12 @@ clean_temp() {
 }
 
 deep_cleanup_preview() {
-    echo
-    echo "========== 深度清理预览（只读估算） =========="
+    ui_title "深度清理预览" "只读估算"
     local category days
     if [[ "${can_scan:-1}" == 0 || ! -x "$(type -P python3)" ]]; then
         retained_categories=" logs temp ari crash"
-        warn "本机没有可用的 Python 3，保留轮转日志、临时文件、AriNode 发布目录及崩溃报告，其余项目继续。"
+        warn "本机没有可用的 Python 3，以下文件会保留。"
+        printf '          %s\n' "轮转日志、临时文件、AriNode 发布目录和崩溃报告。" >&2
     else
         for category in logs temp ari crash; do
             case "$category" in logs|crash) days=3 ;; *) days=1 ;; esac
@@ -990,21 +997,20 @@ deep_cleanup_preview() {
             fi
         done
         if [[ "${preview_failed:-0}" == 1 ]]; then
-            warn "本轮只处理通过检查的项目，未完成预览的类别将保留。"
+            warn "未完成预览的类别将保留，其余项目继续检查。"
         fi
     fi
     echo
-    printf "APT 下载缓存（可清理）：约 %s\n" "$(format_size "$(get_path_size_bytes /var/cache/apt/archives)")"
-    printf "APT 软件索引（保留）：约 %s\n" "$(format_size "$(get_path_size_bytes /var/lib/apt/lists)")"
-    printf "APT 二进制缓存（保留）：约 %s\n" "$(format_size "$(( $(get_path_size_bytes /var/cache/apt/pkgcache.bin) + $(get_path_size_bytes /var/cache/apt/srcpkgcache.bin) ))")"
+    printf "  APT 下载缓存      可清理      约 %s\n" "$(format_size "$(get_path_size_bytes /var/cache/apt/archives)")"
+    printf "  APT 软件索引      保留        约 %s\n" "$(format_size "$(get_path_size_bytes /var/lib/apt/lists)")"
+    printf "  APT 二进制缓存    保留        约 %s\n" "$(format_size "$(( $(get_path_size_bytes /var/cache/apt/pkgcache.bin) + $(get_path_size_bytes /var/cache/apt/srcpkgcache.bin) ))")"
 
-    printf "systemd 日志当前占用：\n"
+    printf '\n'
+    ui_section "systemd 日志" "当前总占用，按时间清理"
     get_journal_size
 
     echo
-    echo "深度模式还会单独询问是否执行 APT 无用依赖清理、是否卸载 Docker 可选插件。"
-    echo "GCC/G++、内核头文件只检查提示，不自动卸载。"
-    echo "预览为当前估算。执行前会再次检查，跳过未通过核验的类别。"
+    info "预览为当前估算，执行前会再次核验。直接回车取消清理。"
 }
 
 system_cleanup_execute() {
@@ -1013,7 +1019,7 @@ system_cleanup_execute() {
     before="$(get_disk_used)" || before=""
 
     echo
-    log "开始执行系统清理..."
+    ui_section "正在清理系统文件"
 
     clean_apt || failed=1
     clean_journal "$days" || failed=1
@@ -1033,7 +1039,7 @@ system_cleanup_execute() {
     if (( preview_failed )); then failed=1; fi
     if [[ "$mode" == deep ]]; then
         if [[ "$scheduled" == 1 ]]; then
-            info "定时深度清理跳过 autoremove 和 Docker 可选插件卸载。"
+            info "定时任务已跳过无用依赖和 Docker 插件卸载。"
         else
             clean_apt_autoremove_review || failed=1
             review_optional_packages || failed=1
@@ -1042,52 +1048,51 @@ system_cleanup_execute() {
     fi
     after="$(get_disk_used)" || after=""
 
-    echo
-    echo "========== 清理结果 =========="
+    ui_title "清理结果"
 
     if [[ "$before" =~ ^[0-9]+$ && "$after" =~ ^[0-9]+$ ]]; then
         if (( before > after )); then
-            log "本次释放空间：$(format_size "$((before-after))")"
+            log "根分区净释放 $(format_size "$((before-after))")"
         else
-            warn "磁盘占用没有明显减少。"
+            ui_line 36 "[提示]" "  根分区占用没有明显减少。" >&2
         fi
     fi
 
     disk_usage || warn "无法读取根分区用量。"
 
     echo
-    echo "========== 关键服务状态检查（只读） =========="
+    ui_section "服务状态" "只读检查"
     local unit_files
     unit_files="$(timeout -k 5 60 systemctl list-unit-files 2>/dev/null || true)"
 
     if grep -q '^ssh\.service' <<< "$unit_files"; then
-        echo "SSH 服务：$(timeout -k 5 60 systemctl is-active ssh 2>/dev/null || true)"
+        ui_field "SSH 服务    " "$(timeout -k 5 60 systemctl is-active ssh 2>/dev/null || true)"
     elif grep -q '^sshd\.service' <<< "$unit_files"; then
-        echo "SSH 服务：$(timeout -k 5 60 systemctl is-active sshd 2>/dev/null || true)"
+        ui_field "SSH 服务    " "$(timeout -k 5 60 systemctl is-active sshd 2>/dev/null || true)"
     else
-        info "未识别到 SSH 服务单元，跳过。"
+        info "未找到 SSH 服务单元。"
     fi
 
     if grep -q '^docker\.service' <<< "$unit_files"; then
-        echo "Docker 服务：$(timeout -k 5 60 systemctl is-active docker 2>/dev/null || true)"
+        ui_field "Docker 服务 " "$(timeout -k 5 60 systemctl is-active docker 2>/dev/null || true)"
     else
-        info "未检测到 Docker 服务单元。"
+        info "未找到 Docker 服务单元。"
     fi
 
     if grep -q '^arinode\.service' <<< "$unit_files"; then
-        echo "AriNode 服务：$(timeout -k 5 60 systemctl is-active arinode 2>/dev/null || true)"
+        ui_field "AriNode 服务" "$(timeout -k 5 60 systemctl is-active arinode 2>/dev/null || true)"
     else
-        info "未检测到 arinode.service。"
+        info "未找到 AriNode 服务单元。"
     fi
 
     if (( failed )); then
-        warn "系统清理有操作失败或因无法确认安全条件而跳过，请检查前面的提示。"
+        warn "部分项目未完成或因安全检查未通过而跳过，请查看上方提示。"
         return 1
     fi
     if (( can_scan )); then
         log "系统清理任务完成。"
     else
-        log "可执行的清理项目已完成，无法逐项核验的文件已保留。"
+        log "可执行的清理项目已完成，无法核验的文件已保留。"
     fi
 }
 
@@ -1101,75 +1106,64 @@ system_cleanup() {
     if [[ "$mode" == "safe" ]]; then
         days=7
 
-        echo
-        echo "========== 安全清理系统垃圾 =========="
-        echo
-        echo "清理内容："
-        echo "  - APT 下载缓存（保留软件索引及二进制缓存）"
-        echo "  - 7 天以前的系统历史日志"
-        echo "  - systemd-tmpfiles 规则认定过期的系统临时文件"
-        echo "  - 仅清理超过 7 天的系统崩溃报告（保留最近 7 天）"
-        echo
-        echo "保留："
-        echo "  - 当前运行内核"
-        echo "  - Docker 容器、镜像及数据卷"
-        echo "  - 不主动扫描业务目录，临时文件另按本机 tmpfiles 规则处理"
-        echo "  - 请勿将需长期保存的项目数据放在临时目录"
-        echo "  - 不卸载任何软件包，不清理 Docker 数据"
+        ui_title "安全清理" "不卸载软件"
+        ui_field "下载缓存" "清空 APT 下载缓存，保留软件索引和二进制缓存"
+        ui_field "过期文件" "清理超过 7 天的 systemd 历史日志和崩溃报告"
+        ui_field "临时文件" "按本机 systemd-tmpfiles 规则处理"
+        printf '\n'
+        ui_section "保留范围"
+        printf '  %s\n' "当前内核、已安装的软件、Docker 容器、镜像和数据卷。" \
+                      "不主动扫描业务目录。请将长期数据放在临时目录之外。"
     else
         days=3
 
-        echo
-        echo "========== 深度清理系统垃圾 =========="
-        echo
-        echo "清理内容："
-        echo "  - APT 下载缓存（保留软件索引及二进制缓存）"
+        ui_title "深度清理" "系统文件"
+        ui_field "下载缓存 " "清空 APT 下载缓存，保留索引和二进制缓存"
+        ui_field "超过 3 天" "systemd 历史日志、轮转日志和崩溃报告"
+        ui_field "超过 1 天" "/tmp 和 /var/tmp 中的普通文件、空目录"
+        printf '               %s\n' "以及 AriNode 的发布临时目录"
+        ui_field "系统规则 " "系统临时文件另按本机 systemd-tmpfiles 规则处理"
         if [[ "$scheduled" == "1" ]]; then
-            echo "  - 定时模式：不自动卸载软件依赖或 Docker 可选插件"
+            ui_field "软件卸载 " "定时任务跳过依赖和 Docker 可选插件卸载"
         else
-            echo "  - 检查不再需要的软件依赖，模拟并确认后才卸载"
-            echo "  - 可选 Docker 插件逐项审核，保护 Docker 核心和 Compose"
+            ui_field "另行确认 " "无用依赖和 Docker 可选插件先模拟，确认后才卸载"
         fi
-        echo "  - 清理 3 天以前的 systemd 历史日志，按时间保留最近 3 天（不以容量上限提前删除近期日志）"
-        echo "  - 清理超过 3 天的历史轮转日志（不删除活动日志）"
-        echo "  - 清理 /tmp、/var/tmp 中超过 1 天的普通临时文件及空目录"
-        echo "  - 清理超过 1 天的 AriNode Release 临时目录"
-        echo "  - 清理超过 3 天的系统崩溃报告"
-        echo
-        echo "明确保留："
-        echo "  - 当前运行内核、系统核心文件及必要软件"
-        echo "  - 活动日志、SSH 密钥、用户账户及系统网络配置"
-        echo "  - AriNode、Xboard 等业务配置、证书和项目文件"
-        echo "  - 所有 Docker 容器、镜像、数据卷及业务目录"
-        echo "  - Docker Compose、Docker 核心、containerd"
-        echo "  - GCC/G++、内核头文件不自动卸载"
-        echo
-        echo "临时目录内的文件可能被删除，请将需长期保留的数据放在其他位置。"
+        printf '\n'
+        ui_section "保留范围"
+        printf '  %s\n' "当前内核、必要软件、活动日志、SSH 密钥、账户和网络配置" \
+                      "AriNode、Xboard 等项目的配置、证书和业务文件" \
+                      "Docker 核心、Compose、containerd、容器、镜像、卷和业务目录" \
+                      "GCC、G++ 和内核头文件不会自动卸载。"
+        ui_line '1;33' '[注意]' '  临时目录中的文件可能被删除，请先移走需要长期保存的数据。'
     fi
 
-    echo
     if apt_is_busy; then
-        warn "检测到 APT/dpkg 正在运行或锁状态无法确认。"
-        warn "APT 缓存、autoremove 和 Docker 可选插件卸载会在执行前再次检查锁状态；其他清理项目仍可按各自的安全检查继续。"
+        warn "APT 或 dpkg 正忙，或暂时无法确认锁状态。"
+        warn "处理缓存和卸载软件前会再次检查锁状态，其他项目照常检查。"
     fi
 
     if [[ "$scheduled" == "1" ]]; then
-        info "当前为 systemd 定时任务，按已保存的计划自动执行，不等待交互确认。"
+        info "按已保存的定时计划执行，无需交互确认。"
     elif [[ "$mode" == "deep" ]]; then
         deep_cleanup_preview || return 1
         echo
-        if ! confirm "确认执行以上深度清理？"; then
-            warn "已取消。"
+        if ! confirm "按预览执行深度清理？"; then
+            ui_line 36 "[取消]" "  已返回，未执行清理。" >&2
             return 0
         fi
     else
-        if ! confirm "确认开始安全清理？"; then
-            warn "已取消。"
+        if ! confirm "开始安全清理？"; then
+            ui_line 36 "[取消]" "  已返回，未执行清理。" >&2
             return 0
         fi
     fi
 
     run_with_cleanup_lock system_cleanup_execute "$mode" "$scheduled" "$days"
+}
+
+ui_container() {
+    local details="${3#*$'\t'*$'\t'}"
+    printf '  %s  /  %s  /  %s\n  ID    %s\n' "${details%%$'\t'*}" "$2" "${details#*$'\t'}" "$1"
 }
 
 # 只移除预览中记录的完整 ID，绝不对容器使用强制删除或 -v。
@@ -1178,13 +1172,13 @@ docker_stopped_container_list() {
     REVIEWED_CONTAINERS=()
     rows="$(docker_cli ps -a --no-trunc --filter status=created --filter status=exited \
         --filter status=dead --format $'{{.ID}}\t{{.State}}\t{{.Names}}\t{{.Image}}')" || return 1
-    printf 'CONTAINER ID\tSTATE\tNAME\tIMAGE\n'
+    printf '  %s\n' '容器名 / 状态 / 镜像'
     while IFS= read -r row; do
         [[ -n "$row" ]] || continue
         IFS=$'\t' read -r id status _ <<< "$row"
         [[ "$id" =~ ^[a-f0-9]{64}$ && "$status" =~ ^(created|exited|dead)$ ]] || return 1
         REVIEWED_CONTAINERS+=("$id")
-        printf '%s\n' "$row"
+        ui_container "$id" "$status" "$row"
     done <<< "$rows"
 }
 
@@ -1199,13 +1193,13 @@ remove_reviewed_containers() {
 
 docker_container_list() {
     echo
-    info "待移除的停止容器（created / exited / dead）"
+    ui_section "已停止的容器" "created / exited / dead"
     docker_stopped_container_list
 }
 
 docker_dangling_images() {
     echo
-    info "悬空镜像："
+    ui_section "悬空镜像" "无标签且没有容器引用"
     if ! docker_cli image ls --filter dangling=true \
         --format 'table {{.ID}}\t{{.Repository}}\t{{.Tag}}\t{{.Size}}' \
         2>/dev/null; then
@@ -1216,7 +1210,7 @@ docker_dangling_images() {
 
 docker_all_images() {
     echo
-    info "当前全部镜像："
+    ui_section "当前全部镜像" "仅清理没有容器引用的镜像"
     if ! docker_cli image ls \
         --format 'table {{.ID}}\t{{.Repository}}\t{{.Tag}}\t{{.Size}}' \
         2>/dev/null; then
@@ -1229,7 +1223,7 @@ docker_network_list() {
     local ids id row full name driver scope used ingress config
     local details='{{.Name}} {{.Driver}} {{.Scope}} {{with .Containers}}{{len .}}{{else}}0{{end}} {{.Ingress}} {{.ConfigOnly}}'
     REVIEWED_NETWORKS=()
-    info "本机未连接容器的自定义网络（保留内置、集群和纯配置网络）"
+    info "仅列出空闲的本机自定义网络，保留内置、集群和纯配置网络。"
     ids="$(docker_cli network ls -q --no-trunc --filter type=custom)" || return 1
     while IFS= read -r id; do
         [[ -n "$id" ]] || continue
@@ -1244,7 +1238,7 @@ docker_network_list() {
            "$config" =~ ^(true|false)$ && "$row" != *$'\n'* ]] || return 1
         case "$name" in bridge|none|host|ingress|docker_gwbridge) continue ;; esac
         if [[ "$scope" == local && "$used" == 0 && "$ingress" == false && "$config" == false ]]; then
-            printf '%s  %s  %s\n' "$id" "$name" "$driver"
+            printf '  网络  %s    驱动  %s\n  ID    %s\n' "$name" "$driver" "$id"
             REVIEWED_NETWORKS+=("$id")
         fi
     done <<< "$ids"
@@ -1268,10 +1262,10 @@ docker_clean_stopped_locked() {
     fi
 
     echo
-    warn "删除停止状态容器会同时删除容器自身未挂载的数据。"
+    warn "容器内未挂载到外部存储的数据将随容器一起删除。"
 
-    if ! confirm "确认删除以上停止状态容器？"; then
-        warn "已取消。"
+    if ! confirm "删除以上已停止的容器？"; then
+        ui_line 36 "[取消]" "  已返回，未执行清理。" >&2
         return 0
     fi
 
@@ -1295,7 +1289,7 @@ docker_clean_dangling_images_locked() {
     fi
 
     if ! confirm "确认清理悬空镜像？"; then
-        warn "已取消。"
+        ui_line 36 "[取消]" "  已返回，未执行清理。" >&2
         return 0
     fi
 
@@ -1320,11 +1314,11 @@ docker_clean_unused_images_locked() {
     fi
 
     echo
-    warn "将删除所有没有任何容器引用的镜像，包括带标签的镜像。"
-    warn "以后创建容器时，可能需要重新下载这些镜像。"
+    warn "所有未被容器引用的镜像都将删除，包括带标签的镜像。"
+    warn "下次创建容器时可能需要重新下载镜像。"
 
     if ! confirm "确认清理未使用镜像？"; then
-        warn "已取消。"
+        ui_line 36 "[取消]" "  已返回，未执行清理。" >&2
         return 0
     fi
 
@@ -1343,15 +1337,15 @@ docker_clean_unused_images() {
 
 docker_clean_build_cache_locked() {
     echo
-    info "当前选定 Builder 的 Docker 构建缓存："
+    ui_section "构建缓存" "当前选定的 Builder"
     if ! builder_usage; then
         warn "无法读取当前 Builder 的构建缓存，取消清理。"
         return 1
     fi
 
-    warn "本操作仅针对当前选定的 Builder，不会遍历其他本地/远程 Buildx Builder。"
-    if ! confirm "确认清理当前 Builder 的全部未使用构建缓存？"; then
-        warn "已取消。"
+    warn "只处理当前选定的 Builder，其他构建器的缓存会保留。"
+    if ! confirm "清理当前 Builder 的全部未使用缓存？"; then
+        ui_line 36 "[取消]" "  已返回，未执行清理。" >&2
         return 0
     fi
 
@@ -1374,10 +1368,10 @@ docker_clean_network_locked() {
     fi
 
     echo
-    warn "仅删除没有容器连接的网络。"
+    ui_line 36 "[提示]" "  只删除没有容器连接的网络。" >&2
 
     if ! confirm "确认清理未使用网络？"; then
-        warn "已取消。"
+        ui_line 36 "[取消]" "  已返回，未执行清理。" >&2
         return 0
     fi
 
@@ -1401,11 +1395,10 @@ docker_check_volumes() {
     local volumes volume mountpoint size found=0
     local failed=0
 
-    echo
-    echo "========== 未使用 Docker 数据卷检查 =========="
+    ui_title "未使用的 Docker 数据卷" "只读检查"
 
     if ! volumes="$(docker_cli volume ls -qf dangling=true 2>/dev/null)"; then
-        warn "无法读取 Docker 数据卷列表；本次不作出‘没有未使用数据卷’的判断。"
+        warn "无法读取数据卷列表，未能确认哪些卷没有被引用。"
         return 1
     fi
 
@@ -1415,7 +1408,7 @@ docker_check_volumes() {
     fi
 
     echo
-    warn "以下数据卷当前没有容器引用："
+    ui_line 36 "[提示]" "  以下数据卷当前没有容器引用。" >&2
     echo
 
     while IFS= read -r volume; do
@@ -1429,18 +1422,18 @@ docker_check_volumes() {
             size="${size%%$'\t'*}"
         fi
 
-        printf "卷名称：%s\n" "$volume"
-        printf "占用空间：%s\n" "$size"
-        printf "存储路径：%s\n" "${mountpoint:-未知}"
-        echo "----------------------------------------------"
+        ui_field "数据卷名" "$volume"
+        ui_field "占用空间" "$size"
+        ui_field "存储路径" "${mountpoint:-未知}"
+        ui_rule
 
         found=1
     done <<< "$volumes"
 
     if (( found == 1 )); then
         echo
-        warn "以上数据卷只进行了检查，没有删除任何数据。"
-        warn "未被引用不代表没有价值，可能保存着数据库或历史业务数据。"
+        ui_line 36 "[提示]" "  本次仅检查，所有数据卷均已保留。" >&2
+        warn "没有容器引用的卷仍可能存有数据库或历史业务数据。"
     fi
     return "$failed"
 }
@@ -1455,18 +1448,17 @@ docker_comprehensive_preview() {
     local -a all_container_ids=()
     local -A used_ids=()
 
-    echo
-    echo "========== Docker 综合清理预览 =========="
+    ui_section "预览清单" "尚未执行删除"
 
     echo
-    info "1. 待删除的停止状态容器（created / exited / dead）："
+    ui_section "[1/5]  已停止的容器" "created / exited / dead"
     if ! docker_stopped_container_list; then
         warn "无法完整读取停止状态容器列表。"
         preview_failed=1
     fi
 
     echo
-    info "2. 待清理的悬空镜像："
+    ui_section "[2/5]  悬空镜像"
     if dangling_output="$(docker_cli image ls -f dangling=true --format 'table {{.ID}}\t{{.Repository}}\t{{.Tag}}\t{{.Size}}' 2>/dev/null)"; then
         printf '%s\n' "$dangling_output"
     else
@@ -1475,7 +1467,7 @@ docker_comprehensive_preview() {
     fi
 
     echo
-    info "3. 待清理的未使用镜像："
+    ui_section "[3/5]  未使用的镜像" "按移除停止容器后的引用关系估算"
 
     # 综合清理会先删除 created/exited/dead 容器。
     # 预览时检查全部容器，仅把清理后仍会保留的容器所引用镜像列为已使用。
@@ -1503,7 +1495,7 @@ docker_comprehensive_preview() {
 
     local unused_found=0
     if (( inspect_incomplete == 1 )); then
-        warn "无法完整检查所有容器的镜像引用；为避免误报，跳过未使用镜像清单。实际清理仍由 Docker 自身判断。"
+        warn "未能核实所有容器的镜像引用，无法列出待清理镜像。"
         preview_failed=1
     elif ! image_list_output="$(docker_cli image ls --no-trunc --format $'{{.ID}}\t{{.Repository}}:{{.Tag}}' 2>/dev/null)"; then
         warn "无法读取 Docker 镜像列表，跳过未使用镜像预览。"
@@ -1515,33 +1507,32 @@ docker_comprehensive_preview() {
             [[ "$image_id" =~ ^[a-f0-9]{64}$ ]] || { preview_failed=1; continue; }
 
             if [[ -z "${used_ids[$image_id]+x}" ]]; then
-                printf "镜像：%-45s 标签：%s\n" "$image_id" "$image_tag"
+                printf '  ID    %s\n  标签  %s\n' "$image_id" "$image_tag"
                 unused_found=1
             fi
         done <<< "$image_list_output"
 
         if (( unused_found == 0 )); then
-            echo "没有发现未使用镜像。"
+            printf '  %s\n' "未发现可清理的镜像。"
         fi
     fi
 
     echo
-    info "4. 当前选定 Builder 的构建缓存："
+    ui_section "[4/5]  构建缓存" "当前选定的 Builder"
     if ! builder_usage; then
         warn "无法读取当前 Builder 的构建缓存。"
         preview_failed=1
     fi
 
     echo
-    info "5. 未使用网络："
+    ui_section "[5/5]  未使用的网络"
     if ! docker_network_list; then
         warn "无法读取未使用网络列表。"
         preview_failed=1
     fi
 
     echo
-    info "6. 数据卷："
-    echo "所有数据卷均保留，不执行删除。"
+    ui_section "数据卷" "全部保留"
     return "$preview_failed"
 }
 
@@ -1553,10 +1544,10 @@ docker_comprehensive_cleanup_execute() {
     local failed=0
 
     echo
-    log "开始 Docker 综合清理..."
+    ui_section "开始执行 Docker 综合清理"
 
     echo
-    info "步骤 1/5：清理停止状态容器"
+    ui_section "[1/5]  移除已停止的容器"
     if remove_reviewed_containers; then
         log "停止状态容器清理完成。"
     else
@@ -1565,7 +1556,7 @@ docker_comprehensive_cleanup_execute() {
     fi
 
     echo
-    info "步骤 2/5：清理悬空镜像"
+    ui_section "[2/5]  清理悬空镜像"
     if docker_cli image prune -f; then
         log "悬空镜像清理完成。"
     else
@@ -1574,7 +1565,7 @@ docker_comprehensive_cleanup_execute() {
     fi
 
     echo
-    info "步骤 3/5：清理未使用镜像"
+    ui_section "[3/5]  清理未使用的镜像"
     if docker_cli image prune -a -f; then
         log "未使用镜像清理完成。"
     else
@@ -1583,7 +1574,7 @@ docker_comprehensive_cleanup_execute() {
     fi
 
     echo
-    info "步骤 4/5：清理当前选定 Builder 的构建缓存"
+    ui_section "[4/5]  清理当前 Builder 的未使用缓存"
     if builder_cleanup; then
         log "当前 Builder 的构建缓存清理完成。"
     else
@@ -1592,7 +1583,7 @@ docker_comprehensive_cleanup_execute() {
     fi
 
     echo
-    info "步骤 5/5：清理未使用网络"
+    ui_section "[5/5]  清理未使用的网络"
     if remove_reviewed_networks; then
         log "未使用网络清理完成。"
     else
@@ -1601,7 +1592,7 @@ docker_comprehensive_cleanup_execute() {
     fi
 
     echo
-    info "清理后的 Docker 空间情况："
+    ui_section "清理后的空间占用" "Docker"
     docker_cli system df || failed=1
 
     if (( failed == 0 )); then
@@ -1614,39 +1605,25 @@ docker_comprehensive_cleanup_execute() {
 
 docker_comprehensive_cleanup_locked() {
     remember_images || return 1
-    echo
-    echo "=================================================="
-    echo "           Docker 综合清理（深度模式）"
-    echo "=================================================="
+    ui_title "Docker 综合清理" "深度模式"
 
     if ! docker_comprehensive_preview; then
-        warn "Docker 清理预览不完整，为避免删除未充分展示的对象，已取消综合清理。"
+        warn "预览不完整，综合清理已取消。"
         return 1
     fi
 
-    echo
-    warn "本次综合清理将执行以下操作："
-    echo "  1. 删除停止状态容器（created / exited / dead）"
-    echo "  2. 清理悬空镜像"
-    echo "  3. 删除所有没有容器引用的镜像"
-    echo "  4. 清理当前选定 Builder 的全部未使用构建缓存"
-    echo "  5. 删除未使用网络"
-
-    echo
-    echo "以下内容绝不会删除："
-    echo "  - 正在运行的容器"
-    echo "  - 清理后仍被容器引用的镜像"
-    echo "  - 所有 Docker 数据卷"
-    echo "  - 宿主机业务目录和项目文件"
-
-    echo
-    warn "注意：未使用镜像删除后，未来可能需要重新下载。"
-    warn "停止容器内部未挂载的数据也会随容器删除。"
-    warn "构建缓存清理仅针对当前选定 Builder。"
-
-    echo
-    if ! confirm "确认执行 Docker 综合深度清理？"; then
-        warn "已取消。"
+    printf '\n'
+    ui_section "执行前确认"
+    ui_field "清理范围" "已停止的容器、悬空镜像和未使用的镜像"
+    printf '              %s\n' "当前 Builder 的全部未使用缓存、未使用的网络"
+    ui_field "保留范围" "运行中的容器、仍被引用的镜像和所有数据卷"
+    printf '              %s\n' "宿主机业务目录和项目文件"
+    printf '\n'
+    warn "停止容器内未挂载到外部存储的数据会随容器一起删除。"
+    warn "删除镜像后，下次使用时可能需要重新下载。"
+    printf '\n'
+    if ! confirm "执行以上 5 项 Docker 清理？"; then
+        ui_line 36 "[取消]" "  已返回，未执行清理。" >&2
         return 0
     fi
 
@@ -1669,7 +1646,7 @@ docker_scheduled_cleanup_execute() {
     docker_network_list && remove_reviewed_networks || { warn "未使用网络清理失败。"; failed=1; }
 
     echo
-    info "定时 Docker 清理后的空间情况："
+    ui_section "定时清理后的空间占用" "Docker"
     docker_cli system df || failed=1
     if (( failed == 0 )); then
         log "定时 Docker 清理完成（保留全部容器、带标签未使用镜像及数据卷）。"
@@ -1680,11 +1657,10 @@ docker_scheduled_cleanup_execute() {
 }
 
 docker_scheduled_cleanup() {
-    echo
-    echo "========== 定时 Docker 清理（保留容器及数据卷） =========="
-    echo "执行：悬空镜像、当前选定 Builder 的全部未使用构建缓存、未使用网络"
-    echo "保留：所有容器（包括停止容器）、带标签的未使用镜像、全部数据卷"
-    echo
+    ui_title "Docker 定时清理"
+    ui_field "清理范围" "悬空镜像、当前 Builder 的全部未使用缓存、未使用网络"
+    ui_field "保留范围" "所有容器（含已停止的容器）、带标签的镜像和全部数据卷"
+    printf '\n'
 
     if ! check_docker; then
         warn "Docker 不可用，本次定时 Docker 清理未执行。"
@@ -1701,40 +1677,24 @@ docker_scheduled_cleanup() {
 docker_menu() {
     local choice
     while true; do
-        clear 2>/dev/null || true
+        [[ -t 1 ]] && clear 2>/dev/null || true
 
-        printf '%b\n' "$CYAN"
-        echo "=================================================="
-        echo "                 Docker 垃圾清理"
-        echo "=================================================="
-        printf '%b\n' "$NC"
+        ui_title "Docker 清理" "保留全部数据卷"
+        ui_section "单项清理"
+        ui_item 1 "已停止的容器      删除后，容器内未挂载的数据会丢失"
+        ui_item 2 "悬空镜像          清理无标签且无容器引用的镜像"
+        ui_item 3 "未使用的镜像      包括带标签但无容器引用的镜像"
+        ui_item 4 "构建缓存          清理当前 Builder 的未使用缓存"
+        ui_item 5 "未使用的网络      仅清理无容器连接的本机自定义网络"
+        printf '\n'
+        ui_section "检查与综合清理"
+        ui_item 6 "检查数据卷        只读查看未使用的卷、大小和路径"
+        ui_item 7 "综合清理          先预览，再依次执行第 1 至 5 项"
+        ui_rule
+        ui_item 0 "返回主菜单"
+        printf '\n'
 
-        echo "1. 清理已停止的容器"
-        echo "   删除已经停止的容器，不影响运行中的容器。"
-        echo
-        echo "2. 清理悬空镜像"
-        echo "   删除没有标签且没有容器使用的镜像。"
-        echo
-        echo "3. 清理未使用镜像"
-        echo "   删除所有没有容器引用的镜像，包括带标签的镜像。"
-        echo
-        echo "4. 清理构建缓存"
-        echo "   删除 Docker 构建过程中产生的未使用缓存。"
-        echo
-        echo "5. 清理未使用网络"
-        echo "   删除没有任何容器连接的 Docker 网络。"
-        echo
-        echo "6. 检查未使用的数据卷"
-        echo "   显示未被容器引用的数据卷及占用空间，只检查不删除。"
-        echo
-        echo "7. Docker 综合清理（深度模式）"
-        echo "   综合执行 1、2、3、4、5，保留所有数据卷。"
-        echo
-        echo "0. 返回主菜单"
-        echo
-        echo "--------------------------------------------------"
-
-        if ! read -r -p "请选择操作 [0-7]: " choice; then
+        if ! read -r -p "  ${UI_PICK}请选择 [0-7]${UI_END} > " choice; then
             echo
             return
         fi
@@ -1772,7 +1732,7 @@ docker_menu() {
                 return
                 ;;
             *)
-                warn "无效选项。"
+                warn "请输入 0 至 7 之间的编号。"
                 sleep 1
                 ;;
         esac
@@ -1787,41 +1747,38 @@ docker_space_analysis() {
     local failed=0
     check_docker || return 1
 
-    echo
-    echo "=================================================="
-    echo "              Docker 占用空间分析"
-    echo "=================================================="
+    ui_title "Docker 空间分析" "只读检查"
 
     echo
-    info "Docker 总体空间占用："
+    ui_section "空间概览"
     docker_cli system df || failed=1
 
     echo
-    info "Docker 详细空间占用："
+    ui_section "占用明细"
     docker_cli system df -v || failed=1
 
     echo
-    info "容器占用情况："
+    ui_section "容器"
     docker_cli ps -a --size \
         --format 'table {{.Names}}\t{{.Status}}\t{{.Size}}' || failed=1
 
     echo
-    info "镜像占用情况："
+    ui_section "镜像"
     docker_cli image ls \
         --format 'table {{.Repository}}\t{{.Tag}}\t{{.Size}}' || failed=1
 
     echo
-    info "数据卷列表："
+    ui_section "数据卷"
     docker_cli volume ls || failed=1
 
     echo
-    info "构建缓存占用："
+    ui_section "构建缓存"
     builder_usage || failed=1
 
     echo
     (( !failed )) || { warn "Docker 分析有项目未能读取。"; return 1; }
     log "Docker 空间分析完成。"
-    warn "本功能只读取信息，不执行删除操作。"
+    ui_line 36 "[提示]" "  本次仅统计空间占用，未删除任何数据。" >&2
 }
 
 # ==================================================
@@ -1829,77 +1786,72 @@ docker_space_analysis() {
 # ==================================================
 
 show_system_info() {
-    clear 2>/dev/null || true
+    [[ -t 1 ]] && clear 2>/dev/null || true
+
+    ui_title "系统及磁盘信息" "只读检查"
+    ui_field "系统版本" "$OS_NAME"
+    ui_field "系统架构" "$ARCH"
+    ui_field "内核版本" "$(uname -r)"
+    ui_field "主机名称" "$(hostname)"
+    ui_field "运行时间" "$(uptime -p 2>/dev/null || uptime)"
 
     echo
-    echo "=================================================="
-    echo "                系统及磁盘信息"
-    echo "=================================================="
-
-    echo
-    echo "系统版本：$OS_NAME"
-    echo "系统架构：$ARCH"
-    echo "内核版本：$(uname -r)"
-    echo "主机名称：$(hostname)"
-    echo "运行时间：$(uptime -p 2>/dev/null || uptime)"
-
-    echo
-    echo "========== CPU 信息 =========="
+    ui_section "CPU"
     if command -v nproc >/dev/null 2>&1; then
-        echo "CPU 核心数：$(nproc)"
+        ui_field "CPU 核数" "$(nproc)"
     fi
     if command -v lscpu >/dev/null 2>&1; then
         lscpu | grep -E 'Model name|Architecture|CPU\(s\)|型号名称' | head -8 || true
     fi
 
     echo
-    echo "========== 内存信息 =========="
+    ui_section "内存"
     free -h || warn "无法读取内存信息。"
 
     echo
-    echo "========== 磁盘分区 =========="
+    ui_section "磁盘分区"
     df -hT
 
     echo
-    echo "========== APT 缓存 =========="
+    ui_section "APT 下载缓存"
     timeout -k 3 60 du -shx /var/cache/apt/archives 2>/dev/null || true
 
     echo
-    echo "========== 临时目录 =========="
+    ui_section "临时目录"
     timeout -k 3 60 du -shx /tmp /var/tmp 2>/dev/null || true
 
     echo
-    echo "========== AriNode Release 临时目录 =========="
+    ui_section "AriNode 发布临时目录"
     timeout -k 3 60 du -shx /var/tmp/arinode-release.* 2>/dev/null || true
 
     echo
-    echo "========== 根目录一级目录占用（只读） =========="
-    info "正在统计根目录一级目录占用，大型磁盘可能需要一些时间..."
+    ui_section "根目录下的空间占用" "仅统计一级目录"
+    info "正在统计目录大小，磁盘较大时可能需要稍等。"
     timeout -k 5 120 du -xhd1 / 2>/dev/null | sort -h || warn "根目录统计超时或不完整。"
 
     show_top_files /var/tmp 10
     show_top_files /var/log 10
 
     echo
-    echo "========== 系统日志 =========="
-    printf "systemd 日志当前占用：\n"
+    ui_section "系统日志"
+    printf '  %s\n' "systemd 日志当前占用"
     get_journal_size
 
     echo
-    echo "========== Docker 状态 =========="
+    ui_section "Docker 状态"
     if command -v docker >/dev/null 2>&1; then
         if check_docker; then
             docker_cli version --format 'Docker 版本：{{.Server.Version}}' 2>/dev/null || true
             docker_cli system df || warn "无法读取 Docker 空间信息。"
         else
-            warn "Docker 已安装，但服务未正常运行。"
+            warn "Docker 已安装，但未能确认本机服务状态。"
         fi
     else
-        echo "未安装 Docker。"
+        info "未安装 Docker。"
     fi
 
     echo
-    echo "=================================================="
+    ui_rule
 }
 
 # ==================================================
@@ -2148,16 +2100,19 @@ EOF
 
 schedule_choose_profile() {
     local choice
-    echo
-    echo "请选择定时清理类型："
-    echo "1. 单独安全清理"
-    echo "2. 单独深度清理"
-    echo "3. 单独 Docker 定时清理（悬空镜像、构建缓存及未使用网络）"
-    echo "4. 安全清理 + Docker 定时清理（悬空镜像、构建缓存及未使用网络）"
-    echo "5. 深度清理 + Docker 定时清理（悬空镜像、构建缓存及未使用网络）"
-    echo "0. 返回定时清理管理"
-    echo
-    if ! read -r -p "请选择 [0-5]: " choice; then return 1; fi
+    ui_title "新建定时任务" "1/3  选择清理类型"
+    ui_item 1 "安全清理"
+    ui_item 2 "深度清理"
+    ui_item 3 "Docker 清理"
+    ui_item 4 "安全清理 + Docker 清理"
+    ui_item 5 "深度清理 + Docker 清理"
+    printf '\n'
+    info "定时任务不会卸载软件，也不会删除容器和数据卷。"
+    info "Docker 只清理悬空镜像、当前 Builder 的未使用缓存和空闲网络。"
+    ui_rule
+    ui_item 0 "返回定时清理管理"
+    printf '\n'
+    if ! read -r -p "  ${UI_PICK}请选择 [0-5]${UI_END} > " choice; then return 1; fi
     case "$choice" in
         0) return 1 ;;
         1) SCHEDULE_PROFILE="safe" ;;
@@ -2165,7 +2120,7 @@ schedule_choose_profile() {
         3) SCHEDULE_PROFILE="docker" ;;
         4) SCHEDULE_PROFILE="safe-docker" ;;
         5) SCHEDULE_PROFILE="deep-docker" ;;
-        *) warn "无效选项。"; return 1 ;;
+        *) warn "编号无效，请选择 0 至 5。"; return 1 ;;
     esac
 }
 
@@ -2181,22 +2136,22 @@ schedule_create() {
         return 1
     fi
     schedule_choose_profile || return 0
-    echo
-    echo "选择定时方式："
-    echo "1. 指定年月日时分（仅执行一次）"
-    echo "2. 每天固定时间"
-    echo "3. 每周固定时间"
-    echo "4. 每月固定时间"
-    echo "5. 间隔时间执行"
-    echo "0. 返回定时清理管理"
-    echo
-    if ! read -r -p "请选择 [0-5]: " kind; then return 0; fi
+    ui_title "新建定时任务" "2/3  选择执行时间"
+    ui_item 1 "仅一次            指定日期和时间"
+    ui_item 2 "每天              指定时间"
+    ui_item 3 "每周              指定星期和时间"
+    ui_item 4 "每月              指定日期和时间"
+    ui_item 5 "固定间隔          按分钟、小时或天重复执行"
+    ui_rule
+    ui_item 0 "返回定时清理管理"
+    printf '\n'
+    if ! read -r -p "  ${UI_PICK}请选择 [0-5]${UI_END} > " kind; then return 0; fi
     [[ "$kind" == "0" ]] && return 0
 
     case "$kind" in
         1)
-            echo "请输入未来的日期和时间，格式：YYYY-MM-DD HH:MM（24 小时制；输入 0 返回）"
-            if ! read -r -p "执行时间： " value; then return 0; fi
+            info "请输入未来的时间，格式为 YYYY-MM-DD HH:MM（24 小时制，输入 0 返回）。"
+            if ! read -r -p "  ${UI_PICK}执行时间${UI_END} > " value; then return 0; fi
             [[ "$value" == "0" ]] && return 0
             if [[ ! "$value" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}[[:space:]][0-9]{2}:[0-9]{2}$ ]]; then
                 warn "日期格式不正确。"
@@ -2218,46 +2173,46 @@ schedule_create() {
             calendar="${value}:00"
             ;;
         2)
-            echo "请输入 24 小时制时间，例如 04:30、15:30（输入 0 返回）"
-            if ! read -r -p "每天执行时间（HH:MM）： " value; then return 0; fi
+            info "使用 24 小时制，例如 04:30。输入 0 返回。"
+            if ! read -r -p "  ${UI_PICK}每天执行时间 [HH:MM]${UI_END} > " value; then return 0; fi
             [[ "$value" == "0" ]] && return 0
             [[ "$value" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]] || { warn "时间格式应为 00:00 至 23:59（24 小时制）。"; return 0; }
             calendar="*-*-* ${value}:00"
             ;;
         3)
             local weekday
-            echo "星期：1.周一 2.周二 3.周三 4.周四 5.周五 6.周六 7.周日（输入 0 返回）"
-            if ! read -r -p "请选择星期 [1-7]： " weekday; then return 0; fi
+            printf '  %s\n' '1 周一   2 周二   3 周三   4 周四   5 周五   6 周六   7 周日' '输入 0 返回。'
+            if ! read -r -p "  ${UI_PICK}选择星期 [1-7]${UI_END} > " weekday; then return 0; fi
             [[ "$weekday" == "0" ]] && return 0
             case "$weekday" in
                 1) weekday="Mon" ;; 2) weekday="Tue" ;; 3) weekday="Wed" ;;
                 4) weekday="Thu" ;; 5) weekday="Fri" ;; 6) weekday="Sat" ;;
                 7) weekday="Sun" ;; *) warn "星期选项无效。"; return 0 ;;
             esac
-            echo "请输入 24 小时制时间，例如 04:30、15:30（输入 0 返回）"
-            if ! read -r -p "每周执行时间（HH:MM）： " value; then return 0; fi
+            info "使用 24 小时制，例如 04:30。输入 0 返回。"
+            if ! read -r -p "  ${UI_PICK}每周执行时间 [HH:MM]${UI_END} > " value; then return 0; fi
             [[ "$value" == "0" ]] && return 0
             [[ "$value" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]] || { warn "时间格式应为 00:00 至 23:59（24 小时制）。"; return 0; }
             calendar="${weekday} *-*-* ${value}:00"
             ;;
         4)
             local day
-            if ! read -r -p "每月几号执行 [1-31]（输入 0 返回）： " day; then return 0; fi
+            if ! read -r -p "  ${UI_PICK}每月执行日期 [1-31，输入 0 返回]${UI_END} > " day; then return 0; fi
             [[ "$day" == "0" ]] && return 0
             [[ "$day" =~ ^([1-9]|[12][0-9]|3[01])$ ]] || { warn "日期应为 1-31。"; return 0; }
-            echo "请输入 24 小时制时间，例如 04:30、15:30（输入 0 返回）"
-            if ! read -r -p "每月执行时间（HH:MM）： " value; then return 0; fi
+            info "使用 24 小时制，例如 04:30。输入 0 返回。"
+            if ! read -r -p "  ${UI_PICK}每月执行时间 [HH:MM]${UI_END} > " value; then return 0; fi
             [[ "$value" == "0" ]] && return 0
             [[ "$value" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]] || { warn "时间格式应为 00:00 至 23:59（24 小时制）。"; return 0; }
             calendar="*-*-${day} ${value}:00"
             if (( day > 28 )); then
-                warn "提示：每月 ${day} 日在没有该日期的月份不会执行（例如 2 月）。"
+                warn "遇到没有 ${day} 日的月份，任务会自动跳过。"
             fi
             ;;
         5)
-            echo "支持格式：30m（30 分钟）、6h（6 小时）、1d（1 天）、7d（7 天）。"
-            echo "建议间隔不少于 1 小时；最短允许 5 分钟。输入 0 返回。"
-            if ! read -r -p "每隔多久执行一次： " value; then return 0; fi
+            info "输入数字和单位，例如 30m（分钟）、6h（小时）或 1d（天）。"
+            info "最短间隔为 5 分钟，建议至少 1 小时。输入 0 返回。"
+            if ! read -r -p "  ${UI_PICK}执行间隔${UI_END} > " value; then return 0; fi
             [[ "$value" == "0" ]] && return 0
             if [[ ! "$value" =~ ^([1-9][0-9]{0,5})(m|h|d)$ ]]; then
                 warn "间隔格式不正确，请使用整数加 m、h 或 d，例如 30m、6h、1d。"
@@ -2280,13 +2235,13 @@ schedule_create() {
                     ;;
             esac
             if (( interval_seconds < 300 )); then
-                warn "间隔不能少于 5 分钟，以避免过于频繁地执行清理。"
+                warn "执行间隔不能少于 5 分钟。"
                 return 0
             fi
             schedule_mode="interval"
             persistent="false"
             ;;
-        *) warn "无效选项。"; return 0 ;;
+        *) warn "编号无效，请选择 0 至 5。"; return 0 ;;
     esac
 
     id="$(date +%Y%m%d%H%M%S)"
@@ -2294,24 +2249,24 @@ schedule_create() {
         (( ${#id} < 46 )) || { err "任务编号冲突过多。"; return 1; }
         id="${id}x"
     done
-    echo
-    echo "========== 定时任务确认 =========="
+    ui_title "新建定时任务" "3/3  核对计划"
     if [[ "$schedule_mode" == "interval" ]]; then
-        echo "执行计划：每隔 ${value} 执行一次"
-        echo "首次执行：创建任务后等待一个完整间隔"
+        ui_field "执行计划" "每隔 ${value} 执行一次"
+        ui_field "首次执行" "创建后等待一个完整间隔"
     else
-        echo "执行计划：$calendar"
+        ui_field "执行计划" "$calendar"
     fi
-    echo "清理类型：$(schedule_profile_label "$SCHEDULE_PROFILE")"
-    echo "时区：$(timedatectl show -p Timezone --value 2>/dev/null || date +%Z)"
+    ui_field "清理类型" "$(schedule_profile_label "$SCHEDULE_PROFILE")"
+    ui_field "系统时区" "$(timedatectl show -p Timezone --value 2>/dev/null || date +%Z)"
     if [[ "$SCHEDULE_PROFILE" == deep || "$SCHEDULE_PROFILE" == deep-docker ]]; then
-        warn "定时深度清理不会执行 autoremove 或卸载 Docker 插件。"
+        warn "定时深度清理会跳过依赖和 Docker 插件卸载。"
     fi
     if [[ "$SCHEDULE_PROFILE" == docker || "$SCHEDULE_PROFILE" == *-docker ]]; then
-        warn "定时 Docker 清理悬空镜像、全部未使用构建缓存（含非悬空缓存）及未使用网络；保留停止容器、带标签镜像及所有数据卷。"
+        warn "将清理悬空镜像、当前 Builder 的所有未使用缓存及未使用网络。"
+        printf '          %s\n' '保留所有容器、带标签的镜像和全部数据卷。' >&2
     fi
     if [[ "$schedule_mode" == "interval" ]]; then
-        warn "间隔任务在 VPS 重启后会重新开始计算间隔，不会补执行停机期间错过的次数。"
+        warn "重启后重新计时。停机期间错过的任务不会补跑。"
     fi
     echo
     if confirm "确认创建此定时任务？"; then
@@ -2325,8 +2280,7 @@ schedule_create() {
 
 schedule_list() {
     local file id service calendar profile interval_value found=0 nullglob_was_set=0
-    echo
-    echo "========== 已配置的定时清理任务 =========="
+    ui_title "定时清理任务"
     shopt -q nullglob && nullglob_was_set=1
     shopt -s nullglob
     for file in /etc/systemd/system/${SCHEDULE_UNIT_PREFIX}-*.timer; do
@@ -2342,16 +2296,16 @@ schedule_list() {
             calendar="每隔 ${interval_value:-未知} 执行一次"
         fi
         echo
-        echo "任务编号：$id"
-        echo "执行计划：${calendar:-未知}"
+        ui_field "任务编号" "$id"
+        ui_field "执行计划" "${calendar:-未知}"
         profile=""
         if [[ -f "$service" && ! -L "$service" ]]; then
             profile="$(sed -nE 's/.*--scheduled[[:space:]]+(safe-docker|deep-docker|safe|deep|docker)([[:space:]]|$).*/\1/p' "$service" 2>/dev/null | head -n1 || true)"
         fi
         if [[ -n "$profile" ]]; then
-            echo "清理类型：$(schedule_profile_label "$profile")"
+            ui_field "清理类型" "$(schedule_profile_label "$profile")"
         else
-            echo "清理类型：未知或服务文件异常"
+            ui_field "清理类型" "未知，请检查服务文件"
         fi
         timeout -k 5 60 systemctl is-enabled "${SCHEDULE_UNIT_PREFIX}-${id}.timer" 2>/dev/null || true
         found=1
@@ -2360,7 +2314,7 @@ schedule_list() {
         shopt -u nullglob
     fi
     if (( found == 0 )); then
-        echo "目前没有已配置的定时清理任务。"
+        info "尚未配置定时清理任务。"
     fi
     echo
     timeout -k 5 60 systemctl list-timers --all --no-pager 2>/dev/null | grep "$SCHEDULE_UNIT_PREFIX" || true
@@ -2370,7 +2324,7 @@ schedule_delete() {
     local id
     schedule_list
     echo
-    if ! read -r -p "请输入要删除的任务编号（直接回车取消）： " id; then return 0; fi
+    if ! read -r -p "  ${UI_PICK}要删除的任务编号 [回车取消]${UI_END} > " id; then return 0; fi
     [[ -n "$id" ]] || return 0
     [[ "$id" =~ ^[0-9]{14}x{0,32}$ ]] || { warn "任务编号格式不正确。"; return 0; }
 
@@ -2390,7 +2344,7 @@ schedule_view_logs() {
     fi
     schedule_list
     echo
-    if ! read -r -p "请输入要查看日志的任务编号（例如：20261210021124，输入 0 返回）： " id; then return 0; fi
+    if ! read -r -p "  ${UI_PICK}查看日志的任务编号 [输入 0 或回车返回]${UI_END} > " id; then return 0; fi
     [[ "$id" == "0" || -z "$id" ]] && return 0
     [[ "$id" =~ ^[0-9]{14}x{0,32}$ ]] || { warn "任务编号格式不正确。"; return 0; }
     logfile="${SCHEDULE_LOG_DIR}/${id}.log"
@@ -2401,11 +2355,13 @@ schedule_view_logs() {
         warn "该任务尚无日志，或日志文件不存在。"
         return 0
     fi
-    echo
-    echo "1. 查看执行摘要（直接回车即可）"
-    echo "2. 查看最近一次详细执行日志"
-    echo "0. 返回"
-    if ! read -r -p "请选择 [默认 1]： " choice; then return 0; fi
+    ui_title "执行日志" "$id"
+    ui_item 1 "查看执行摘要      默认"
+    ui_item 2 "查看最近一次执行的详细日志"
+    ui_rule
+    ui_item 0 "返回定时清理管理"
+    printf '\n'
+    if ! read -r -p "  ${UI_PICK}请选择 [0-2，默认 1]${UI_END} > " choice; then return 0; fi
     # 直接回车默认查看摘要。
     choice="${choice:-1}"
     case "$choice" in
@@ -2442,7 +2398,7 @@ schedule_view_logs() {
             fi
             ;;
         0) return 0 ;;
-        *) warn "无效选项。" ;;
+        *) warn "编号无效，请选择 0、1 或 2。" ;;
     esac
 }
 
@@ -2491,17 +2447,14 @@ schedule_log_cleanup() {
 schedule_log_cleanup_menu() {
     local choice
     while true; do
-        echo
-        echo "=================================================="
-        echo "                 清理工具历史日志"
-        echo "=================================================="
-        echo
-        echo "1. 清理过期摘要日志（超过 90 天）"
-        echo "2. 清理过期详细日志（超过 30 天）"
-        echo "3. 清理全部历史日志（保留当前任务日志）"
-        echo "0. 返回"
-        echo
-        if ! read -r -p "请选择 [0-3]： " choice; then return; fi
+        ui_title "清理历史日志" "仅限本工具的定时任务"
+        ui_item 1 "清理摘要日志      仅删除超过 90 天的记录"
+        ui_item 2 "清理详细日志      仅删除超过 30 天的记录"
+        ui_item 3 "清理全部日志      保留正在执行的任务日志"
+        ui_rule
+        ui_item 0 "返回定时清理管理"
+        printf '\n'
+        if ! read -r -p "  ${UI_PICK}请选择 [0-3]${UI_END} > " choice; then return; fi
         case "$choice" in
             1)
                 if confirm "确认删除超过 90 天的摘要日志？"; then schedule_log_cleanup summary; fi
@@ -2512,13 +2465,13 @@ schedule_log_cleanup_menu() {
                 pause
                 ;;
             3)
-                echo "此操作会删除 sys-clean 的所有历史摘要和详细日志。"
-                echo "正在执行的定时任务日志会自动保留。"
-                if confirm "确认清理全部历史日志？此操作不可撤销。"; then schedule_log_cleanup all; fi
+                ui_line '1;33' "[注意]" "  将删除本工具的全部历史摘要和详细日志，无法恢复。"
+                printf '          %s\n' "正在执行的任务日志会保留。"
+                if confirm "确认清理全部历史日志？"; then schedule_log_cleanup all; fi
                 pause
                 ;;
             0) return ;;
-            *) warn "无效选项。"; sleep 1 ;;
+            *) warn "请输入 0 至 3 之间的编号。"; sleep 1 ;;
         esac
     done
 }
@@ -2526,20 +2479,18 @@ schedule_log_cleanup_menu() {
 schedule_menu() {
     local choice
     while true; do
-        clear 2>/dev/null || true
-        echo
-        echo "=================================================="
-        echo "                 定时清理管理"
-        echo "=================================================="
-        echo
-        echo "1. 新建定时清理任务"
-        echo "2. 查看已有定时任务"
-        echo "3. 删除定时任务"
-        echo "4. 查看任务执行日志"
-        echo "5. 清理工具历史日志"
-        echo "0. 返回主菜单"
-        echo
-        if ! read -r -p "请选择 [0-5]： " choice; then return; fi
+        [[ -t 1 ]] && clear 2>/dev/null || true
+        ui_title "定时清理管理"
+        ui_item 1 "新建任务          选择清理类型和执行时间"
+        ui_item 2 "查看任务          查看任务编号、计划和启用状态"
+        ui_item 3 "删除任务          保留已有的执行日志"
+        printf '\n'
+        ui_item 4 "查看执行日志      查看执行摘要或最近一次详情"
+        ui_item 5 "清理历史日志      按保留期限或全部清理"
+        ui_rule
+        ui_item 0 "返回主菜单"
+        printf '\n'
+        if ! read -r -p "  ${UI_PICK}请选择 [0-5]${UI_END} > " choice; then return; fi
         case "$choice" in
             1) schedule_create; pause ;;
             2) schedule_list; pause ;;
@@ -2547,7 +2498,7 @@ schedule_menu() {
             4) schedule_view_logs; pause ;;
             5) schedule_log_cleanup_menu ;;
             0) return ;;
-            *) warn "无效选项。"; sleep 1 ;;
+            *) warn "请输入 0 至 5 之间的编号。"; sleep 1 ;;
         esac
     done
 }
@@ -2559,48 +2510,31 @@ schedule_menu() {
 main_menu() {
     local choice
     while true; do
-        clear 2>/dev/null || true
+        [[ -t 1 ]] && clear 2>/dev/null || true
 
-        printf '%b\n' "$CYAN"
-        echo "=================================================="
-        echo "          Linux VPS 系统清理工具 v${SCRIPT_VERSION}"
-        echo "系统：${OS_NAME}"
-        echo "=================================================="
-        printf '%b\n' "$NC"
-
-        echo "架构：$ARCH"
-        echo "内核：$(uname -r)"
+        ui_title "$SCRIPT_NAME" "v${SCRIPT_VERSION}"
+        ui_field "系统版本" "$OS_NAME"
+        ui_field "系统架构" "$ARCH"
+        ui_field "内核版本" "$(uname -r)"
         disk_usage || warn "无法读取磁盘用量。"
 
-        echo
-        echo "---------------------- 主菜单 ----------------------"
-        echo
-        echo "1. 安全清理系统垃圾"
-        echo "   保守清理 APT 缓存、过期日志和系统临时文件；不卸载软件。"
-        echo
-        echo "2. 深度清理系统垃圾"
-        echo "   深度整理 APT 下载缓存、日志、临时文件及可选组件；保留软件索引、业务数据和系统核心文件。"
-        echo
-        echo "3. Docker 垃圾清理"
-        echo "   清理停止的容器、无用镜像、当前 Builder 的构建缓存及未使用网络。"
-        echo
-        echo "4. Docker 占用空间分析"
-        echo "   分析 Docker 镜像、容器、数据卷及构建缓存的空间占用。"
-        echo
-        echo "5. 查看系统及磁盘信息"
-        echo "   查看系统资源、目录占用、临时目录及日志大文件。"
-        echo
-        echo "6. 定时清理管理"
-        echo "   支持指定日期、每日/每周/每月固定时间及间隔执行。"
-        echo
-        echo "0. 退出"
-        echo
-        echo "----------------------------------------------------"
-        echo
+        printf '\n'
+        ui_section "清理空间"
+        ui_item 1 "安全清理          清理缓存和过期文件，保留所有软件"
+        ui_item 2 "深度清理          先预览，卸载依赖或插件另行确认"
+        ui_item 3 "Docker 清理       选择清理对象，保留全部数据卷"
+        printf '\n'
+        ui_section "查看与管理"
+        ui_item 4 "Docker 空间分析   只读查看镜像、容器、卷和构建缓存"
+        ui_item 5 "系统及磁盘信息    查看系统资源、分区和大文件"
+        ui_item 6 "定时清理管理      管理清理计划和执行日志"
+        ui_rule
+        ui_item 0 "退出"
+        printf '\n'
 
-        if ! read -r -p "请选择操作 [0-6]: " choice; then
+        if ! read -r -p "  ${UI_PICK}请选择 [0-6]${UI_END} > " choice; then
             echo
-            log "输入流已结束，退出。"
+            log "输入结束，已退出。"
             exit 0
         fi
 
@@ -2628,11 +2562,11 @@ main_menu() {
                 schedule_menu || true
                 ;;
             0)
-                log "感谢使用，再见！"
+                log "已退出，感谢使用。"
                 exit 0
                 ;;
             *)
-                warn "无效选项，请重新选择。"
+                warn "请输入 0 至 6 之间的编号。"
                 sleep 1
                 ;;
         esac
@@ -2770,30 +2704,31 @@ run_scheduled_profile() {
 # ==================================================
 
 usage() {
-    printf '%s %s\n用法：%s [选项]\n\n' "$SCRIPT_NAME" "$SCRIPT_VERSION" "${0##*/}"
+    ui_title "$SCRIPT_NAME" "v${SCRIPT_VERSION}"
+    printf '  bash %s [选项]\n\n' "${0##*/}"
     cat <<'EOF'
-无参数：进入交互菜单。
-  -h, --help            显示帮助
-  -V, --version         显示版本
-  所有交互确认仅接受 y 或 yes，其余输入和直接回车均取消。
-  通过 /proc 核对占用。缺少 Python 3 时保留需逐项核验的文件，其他清理继续。
-  --safe               直接执行安全清理（需要交互确认）
-  --deep               直接执行深度清理（需要交互确认）
-  --scheduled PROFILE  供 systemd 定时任务调用，不进行交互确认
+  不带参数运行时，进入主菜单。
 
-安全策略：
-  - 深度清理保留 APT 软件索引，不因网络异常清空现有索引。
-  - 手动、定时及日志清理共用互斥锁。
-  - Docker 仅操作本机默认服务，构建缓存限可核验的本机 Builder。
+  常用选项
+    -h, --help            显示帮助
+    -V, --version         显示版本
+    --safe                安全清理，确认后执行
+    --deep                深度清理，先预览再确认
+    --scheduled PROFILE   供 systemd 调用，按计划执行，无需交互确认
 
-PROFILE：
-  safe          安全清理
-  deep          深度清理（跳过 autoremove 和可选插件卸载）
-  docker        Docker 定时清理
-  safe-docker   安全清理 + Docker 定时清理
-  deep-docker   深度清理 + Docker 定时清理
+  定时任务类型（PROFILE）
+    safe          安全清理
+    deep          深度清理，跳过依赖和可选插件卸载
+    docker        清理悬空镜像、未使用的构建缓存和网络
+    safe-docker   安全清理 + Docker 定时清理
+    deep-docker   深度清理 + Docker 定时清理
 
-定时任务由菜单“定时清理管理”创建和管理。
+  操作说明
+    主菜单第 6 项可管理定时任务。定时清理不卸载软件。
+    确认时输入 y 或 yes 继续，直接回车选择否。
+    手动、定时和日志清理共用一把锁。深度清理保留 APT 索引。
+    系统通过 /proc 核对占用。没有 Python 3 时保留需逐项核验的文件。
+    只操作本机默认 Docker 服务和可核实的本机 Builder。
 EOF
 }
 
