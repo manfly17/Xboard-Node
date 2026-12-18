@@ -47,11 +47,10 @@ ui_field() {
     printf '\n'
 }
 ui_item() {
-    local number tone="${3:-1;36}"
-    if [[ "$1" == 0 ]]; then tone=1; fi
+    local number
     printf -v number '  %2s.' "$1"
-    ui_text "$tone" "$number"
-    printf '  %s\n' "$2"
+    ui_text '1;97' "$number"
+    printf '%s\n' "$2"
 }
 # 两个汉字或四个英文字符的标签，续行与正文对齐。
 ui_note() {
@@ -73,7 +72,6 @@ ui_main_items() {
     ui_item 4 "重启节点"
     ui_item 5 "查看运行状态"
     ui_item 6 "查看实时日志"
-    echo
     ui_item 7 "查看节点配置"
     ui_item 8 "编辑节点配置"
     ui_item 9 "自定义 DNS 解锁 IP"
@@ -1581,7 +1579,7 @@ def ui_tint(text, code):
     return str(text)
 
 def ui_item(number, label):
-    print("  " + ui_tint(f"{number:>2}.", "1;36" if number else "1") + "  " + label)
+    print("  " + ui_tint(f"{number:>2}.", "1;97") + label)
 
 def ui_heading(label):
     print(ui_tint("  " + label, "1;36"))
@@ -2232,9 +2230,14 @@ def make_cert(node_id, default_domain="",protocol="",explicit_sni=""):
     print()
     ui_heading(f"节点 {node_id} 的证书设置")
     ui_item(1, "HTTP-01 自动申请")
+    print(ui_tint("     域名须指向本机，公网 TCP 80 须能访问验证服务。", "36"))
     ui_item(2, "DNS-01 自动申请（Cloudflare / AliDNS）")
+    print(ui_tint("     需提供 DNS 服务商的 API 凭据，无需开放 80 端口。", "36"))
     ui_item(3, "自签名证书")
-    ui_item(4, "使用已有证书文件")
+    print(ui_tint("     Xboard 的 VMess 订阅需受信任证书，请选 1、2 或 4。" if protocol == "vmess" else
+                  "     严格校验时，客户端须事先信任该证书。", "36"))
+    ui_item(4, "使用已有证书和私钥文件")
+    print(ui_tint("     请填写配套证书和私钥的绝对路径。", "36"))
     while True:
         mode = ask("  请选择证书方式 [1]： ", "1")
         if mode in {"1", "2"} and is_ip_name(default_domain):
@@ -2729,11 +2732,15 @@ PY_RESOLV_COMPARE
 show_version() {
     ui_field "脚本版本" "Xboard-Node ${SCRIPT_VERSION}"
     if command -v docker >/dev/null 2>&1; then
-        local image_name
+        local image_name image_id
         image_name="$(timeout --kill-after=2s 5s docker inspect --format '{{.Config.Image}}' "$CONTAINER" 2>/dev/null || true)"
         ui_field "容器镜像" "${image_name:-未运行/未创建}"
-        timeout --kill-after=2s 5s docker inspect "$CONTAINER" --format '运行容器镜像 ID：{{.Image}}' 2>/dev/null || true
-        timeout --kill-after=2s 5s docker image inspect "$IMAGE" --format '本地标签镜像 ID：{{.Id}}' 2>/dev/null || true
+        if image_id="$(timeout --kill-after=2s 5s docker inspect "$CONTAINER" --format '{{.Image}}' 2>/dev/null)" && [[ -n "$image_id" ]]; then
+            printf '  运行容器镜像 ID\n    %s\n' "$image_id"
+        fi
+        if image_id="$(timeout --kill-after=2s 5s docker image inspect "$IMAGE" --format '{{.Id}}' 2>/dev/null)" && [[ -n "$image_id" ]]; then
+            printf '  本地标签镜像 ID\n    %s\n' "$image_id"
+        fi
     fi
 }
 
@@ -3464,8 +3471,10 @@ uninstall_menu() {
 # -------------------- 管理菜单 --------------------
 show_menu() {
     if [[ -t 1 && ${TERM:-} != dumb ]]; then clear 2>/dev/null || true; fi
-    ui_text '1;36' "  ──  Xboard-Node 节点管理工具 ${SCRIPT_VERSION}  ──"
+    blue '================================================='
+    ui_text '1;36' "           Xboard-Node 节点管理面板${SCRIPT_VERSION}"
     printf '\n'
+    blue '================================================='
     ui_field "项目目录" "$PROJECT_DIR"
     ui_field "配置文件" "$PROJECT_DIR/config/config.yml"
     ui_field "备份目录" "$PROJECT_DIR/backup"
