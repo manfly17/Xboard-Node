@@ -351,24 +351,72 @@ is_arinode_manager_running() {
     return 1
 }
 
-# 预览和清理使用同一分类器。所有路径来自固定根目录，以目录描述符逐级打开。
-# 扫描与占用检查全部完成后才删除，拒绝跨挂载、跟随符号链接及删除刚被替换的文件。
+# 普通临时文件和应用发布临时目录分别核验，只合并展示，不放宽删除规则。
 scan_candidates() {
-    local category="$1" days="$2" action="$3"
-    if [[ "$action" == apply && " ${retained_categories:-} " == *" $category "* ]]; then
-        # 预览未完成的类别不参与本轮删除。
-        return 0
-    fi
-    if [[ "$category" == ari ]] && is_arinode_manager_running; then
-        info "AriNode 管理或安装进程正在运行，保留发布目录。"
-        if [[ "$action" == preview ]]; then retained_categories+=" ari"; fi
-        return 0
-    fi
+    local category="$1" days="$2" action="$3" label state part stats
+    local count=0 busy=0 size=0 reported=0 failed=0 part_failed suffix="" grouped=""
+    local -a parts=("$category")
+    case "$category" in
+        logs)  label="历史轮转日志    " ;;
+        temp)  label="临时文件及目录  "; parts=(temp ari) ;;
+        crash) label="系统崩溃报告    " ;;
+        *) return 1 ;;
+    esac
     if [[ ! -x "$(type -P python3)" ]]; then
         warn "本机没有可用的 Python 3，保留本轮需逐项核验的文件。"
+        if [[ "$action" == preview ]]; then retained_categories+=" ${parts[*]}"; fi
         return 1
     fi
-    python3 -I -S - "$category" "$days" "$action" <<'PYSCAN'
+
+    for part in "${parts[@]}"; do
+        # 一类预览失败不会影响另一类，执行时只跳过未通过该类预览的内容。
+        if [[ "$action" == apply && " ${retained_categories:-} " == *" $part "* ]]; then
+            continue
+        fi
+        if [[ "$part" == ari ]] && is_arinode_manager_running; then
+            if [[ "$action" == preview ]]; then retained_categories+=" $part"; fi
+            suffix="  （部分临时目录已保留）"
+            continue
+        fi
+        part_failed=0
+        stats="$(scan_category "$part" "$days" "$action" "$label")" || part_failed=1
+        # 部分删除失败时仍计入已完成的项目。诊断信息始终走标准错误。
+        if [[ "$stats" =~ ^([0-9]+)[[:space:]]([0-9]+)[[:space:]]([0-9]+)$ ]]; then
+            count=$((count + BASH_REMATCH[1]))
+            busy=$((busy + BASH_REMATCH[2]))
+            size=$((size + BASH_REMATCH[3]))
+            reported=1
+        elif (( !part_failed )); then
+            warn "未能核实清理统计数据。"
+            part_failed=1
+        fi
+        if (( part_failed )); then
+            if [[ "$action" == preview ]]; then retained_categories+=" $part"; fi
+            failed=1
+        fi
+    done
+
+    if (( reported )); then
+        if [[ "$action" == preview ]]; then state="候选"; else state="已处理"; fi
+        if (( failed )); then suffix="  （部分项目未完成）"; fi
+        # 保持原来的千位分隔格式，不依赖终端区域设置。
+        while (( ${#size} > 3 )); do
+            grouped=",${size: -3}$grouped"
+            size="${size:0:${#size}-3}"
+        done
+        printf '  %s  保留 %s 天  %s %s 项  使用中 %s 项  约 %s B%s\n' \
+            "$label" "$days" "$state" "$count" "$busy" "$size$grouped" "$suffix" || {
+            if [[ "$action" == preview ]]; then retained_categories+=" ${parts[*]}"; fi
+            return 1
+        }
+    fi
+    return "$failed"
+}
+
+# 预览和清理使用同一分类器。所有路径来自固定根目录，以目录描述符逐级打开。
+# 扫描与占用检查全部完成后才删除，拒绝跨挂载、跟随符号链接及删除刚被替换的文件。
+scan_category() {
+    python3 -I -S - "$1" "$2" "$3" "$4" <<'PYSCAN'
 import os
 import re
 import stat
@@ -376,9 +424,7 @@ import sys
 import time
 from contextlib import contextmanager
 
-category, days, action = sys.argv[1:]
-labels = {"logs": "历史轮转日志    ", "temp": "临时文件及空目录",
-        "ari": "AriNode 发布目录", "crash": "系统崩溃报告    "}
+category, days, action, label = sys.argv[1:]
 roots = {"logs": ["/var/log"], "temp": ["/tmp", "/var/tmp"],
          "ari": ["/var/tmp"], "crash": ["/var/crash"]}
 if category not in roots or days not in ("1", "3", "7") or action not in ("preview", "apply"):
@@ -604,7 +650,7 @@ try:
             visit(directory, root, mount(directory))
     check_usage()
 except (OSError, ValueError, OverflowError, RecursionError) as exc:
-    sys.exit("  [注意]  %s的扫描或占用检查未完成，已跳过。%s" % (labels[category].strip(), repr(str(exc))))
+    sys.exit("  [注意]  %s的扫描或占用检查未完成，已跳过。%s" % (label.strip(), repr(str(exc))))
 
 for plan in plans:
     if any(p in busy for p, _ in plan):
@@ -621,8 +667,7 @@ for plan in plans:
     except OSError as exc:
         failed = True
         warn("复核或删除失败，已停止处理此项。部分子项可能已删除。", plan[-1][0])
-state = "候选" if action == "preview" else "已处理"
-print(f"  {labels[category]}  保留 {days} 天  {state} {removed} 项  使用中 {rejected} 项  约 {size:,} B")
+print(removed, rejected, size)
 sys.exit(int(failed))
 PYSCAN
 }
@@ -974,14 +1019,11 @@ deep_cleanup_preview() {
     if [[ "${can_scan:-1}" == 0 || ! -x "$(type -P python3)" ]]; then
         retained_categories=" logs temp ari crash"
         warn "本机没有可用的 Python 3，以下文件会保留。"
-        printf '          %s\n' "轮转日志、临时文件、AriNode 发布目录和崩溃报告。" >&2
+        printf '          %s\n' "轮转日志、临时文件、临时目录和崩溃报告。" >&2
     else
-        for category in logs temp ari crash; do
+        for category in logs temp crash; do
             case "$category" in logs|crash) days=3 ;; *) days=1 ;; esac
-            if ! scan_candidates "$category" "$days" preview; then
-                retained_categories+=" $category"
-                preview_failed=1
-            fi
+            scan_candidates "$category" "$days" preview || preview_failed=1
         done
         if [[ "${preview_failed:-0}" == 1 ]]; then
             warn "未完成预览的类别将保留，其余项目继续检查。"
@@ -1017,7 +1059,6 @@ system_cleanup_execute() {
         if [[ "$mode" == deep ]]; then
             scan_candidates logs 3 apply || failed=1
             scan_candidates temp 1 apply || failed=1
-            scan_candidates ari 1 apply || failed=1
         fi
         scan_candidates crash "$days" apply || failed=1
     elif [[ "$mode" == safe || "$scheduled" == 1 ]]; then
@@ -1068,8 +1109,6 @@ system_cleanup_execute() {
 
     if grep -q '^arinode\.service' <<< "$unit_files"; then
         ui_field "AriNode 服务" "$(timeout -k 5 60 systemctl is-active arinode 2>/dev/null || true)"
-    else
-        info "未找到 AriNode 服务单元。"
     fi
 
     if (( failed )); then
@@ -1107,8 +1146,7 @@ system_cleanup() {
         ui_title "深度清理" "系统文件"
         ui_field "下载缓存 " "清空 APT 下载缓存，保留索引和二进制缓存"
         ui_field "超过 3 天" "systemd 历史日志、轮转日志和崩溃报告"
-        ui_field "超过 1 天" "/tmp 和 /var/tmp 中的普通文件、空目录"
-        printf '               %s\n' "以及 AriNode 的发布临时目录"
+        ui_field "超过 1 天" "/tmp 和 /var/tmp 下的普通文件、空目录及部分应用临时目录"
         ui_field "系统规则 " "系统临时文件另按本机 systemd-tmpfiles 规则处理"
         if [[ "$scheduled" == "1" ]]; then
             ui_field "软件卸载 " "定时任务不卸载软件包"
@@ -1118,7 +1156,7 @@ system_cleanup() {
         printf '\n'
         ui_section "保留范围"
         printf '  %s\n' "当前内核、必要软件、活动日志、SSH 密钥、账户和网络配置" \
-                      "AriNode、Xboard 等项目的配置、证书和业务文件" \
+                      "临时目录外的应用配置、证书和业务文件" \
                       "Docker 引擎、CLI、Buildx、Compose 和 containerd" \
                       "Docker 容器、镜像、数据卷和业务目录" \
                       "GCC、G++ 和内核头文件不会自动卸载。"
@@ -1807,10 +1845,6 @@ show_system_info() {
     echo
     ui_section "临时目录"
     timeout -k 3 60 du -shx /tmp /var/tmp 2>/dev/null || true
-
-    echo
-    ui_section "AriNode 发布临时目录"
-    timeout -k 3 60 du -shx /var/tmp/arinode-release.* 2>/dev/null || true
 
     echo
     ui_section "根目录下的空间占用" "仅统计一级目录"
