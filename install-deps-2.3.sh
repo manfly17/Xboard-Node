@@ -21,7 +21,8 @@
 #
 # Docker：
 #   Docker CE
-#   Docker Compose V2
+#   Docker Compose V2 或更高版本（必需）
+#   Docker Buildx（推荐，仓库无可用版本时跳过）
 #
 # 安全原则：
 #   1. 已安装依赖不重复安装
@@ -251,7 +252,10 @@ cleanup_apt_temp() {
     local rc=$? tmp
     trap - ERR EXIT
     trap '' INT TERM HUP
-    if (( !REPO_COMMITTED && rc != 0 )); then rollback_repository || warn "Docker 源回滚未完成。"; fi
+    # 仅查询推荐插件、没有安装任何 Docker 软件包时，也撤销本次临时变更。
+    if (( !REPO_COMMITTED )) && [[ -n "$SOURCE_DRAFT" || -n "$KEY_DRAFT" ]]; then
+        rollback_repository || warn "Docker 源回滚未完成。"
+    fi
     for tmp in "$SOURCE_DRAFT" "$KEY_DRAFT"; do
         [[ -z "$tmp" ]] || rm -f -- "$tmp" || warn "临时文件未能清理：$tmp"
     done
@@ -524,7 +528,9 @@ if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
     cat <<EOF
   bash ${0##*/} [选项]
 
-  不带参数运行时，检查基础依赖、Docker 和 Compose，补装缺失项。
+  不带参数运行时，检查并补装基础依赖、Docker 和 Compose v2 或更高版本。
+  Buildx 为推荐插件。缺失时尝试补装，无可用版本时提示并继续。
+  软件源校验、安装计划或 APT 安装失败时仍会停止。
   已有软件和 Docker 数据会保留。脚本不会主动升级或卸载软件。
   安装前核对软件来源和计划，失败时尝试撤销尚未提交的源变更。
 
@@ -1027,10 +1033,22 @@ candidate_origin_ok() {
 }
 
 verify_candidate() {
-    local package="$1" mode="$2" policy candidate
+    local package="$1" mode="$2" requirement="${3:-required}" policy candidate
+    VERIFIED_VERSION=""
     policy="$(apt_cache policy "$package" 2>&1)" || die "查询 $package 的 APT 候选版本失败。"
-    candidate="$(awk '$1=="Candidate:" {print $2; exit}' <<< "$policy")"
+    candidate="$(awk '$1=="Candidate:" {print $2; exit}' <<< "$policy")" ||
+        die "解析 $package 的 APT 候选版本失败。"
     if [[ -z "$candidate" || "$candidate" == "(none)" ]]; then
+        if [[ "$requirement" == recommended ]]; then
+            # apt-cache 查不到包时可能没有输出，不能把异常输出视为正常缺包。
+            if [[ -z "$policy" || "$policy" == "N: Unable to locate package $package" ]]; then
+                return 1
+            fi
+            if [[ "$candidate" == "(none)" && ! "$policy" =~ (^|[[:space:]])[EW]: ]]; then
+                return 1
+            fi
+            die "无法确认 $package 的 APT 候选状态，请检查软件源和索引。"
+        fi
         if [[ "$mode" == distro ]]; then return 1; fi
         err_debian11_docker_eol_context
         die "$package 没有可用候选版本。"
@@ -1042,18 +1060,66 @@ verify_candidate() {
     ok "$package $candidate 的来源已核实。"
 }
 
-install_distro_compose() {
+# 先核实全部缺失的插件，再统一模拟并安装，避免重复配置仓库。
+queue_distro_compose() {
     local package
     for package in docker-compose-v2 docker-compose; do
         verify_candidate "$package" distro || continue
         # Debian 13 的 v2 插件也可能以 docker-compose 提供，禁止安装旧版 v1。
         dpkg --compare-versions "${VERIFIED_VERSION#*:}" ge 2 || continue
         pkg_installed "$package" && die "$package 已安装但 docker compose 不可用，请检查 CLI 插件路径。"
-        apt_install_safe "$package=$VERIFIED_VERSION"
+        DOCKER_PACKAGES+=("$package=$VERIFIED_VERSION")
         COMPOSE_SOURCE="发行版 $package"
         return 0
     done
     die "发行版没有来源可验证的 Compose v2 或更新版本。"
+}
+
+# 仅无候选版本可跳过。仓库、架构或签名异常仍按原规则停止。
+queue_buildx() {
+    local mode="$1" package=docker-buildx-plugin
+    if [[ "$mode" == distro ]]; then package=docker-buildx; fi
+    if verify_candidate "$package" "$mode" recommended; then
+        DOCKER_PACKAGES+=("$package=$VERIFIED_VERSION")
+    else
+        BUILDX_SKIP_REASON="软件源中没有可用的 $package"
+        warn "$BUILDX_SKIP_REASON，跳过 Buildx，继续检查必需依赖。"
+    fi
+}
+
+# 仅当 CLI 明确报告缺失，且未登记安装时，才允许补装。
+# 版本未知、检查超时、已安装但不可用均保留原状，不覆盖现有插件。
+probe_buildx() {
+    local output rc line
+    local version_re='^((github\.com/docker/buildx|[Dd]ocker [Bb]uildx|[Bb]uildx)[[:space:]]+)?(version[[:space:]]+)?(v?[0-9]+\.[0-9]+[0-9A-Za-z.+:~_-]*)([[:space:]]|$)'
+    BUILDX_STATE=unavailable
+    BUILDX_VERSION=""
+    BUILDX_DETAIL=""
+    if output="$(LC_ALL=C timeout -k 2 10 docker buildx version 2>&1)"; then
+        while read -r line; do
+            if [[ "$line" =~ $version_re ]]; then
+                BUILDX_VERSION="${BASH_REMATCH[4]}"
+                BUILDX_STATE=ready
+                return 0
+            fi
+        done <<< "$output"
+        BUILDX_DETAIL="无法核实 Buildx 版本"
+        return 0
+    else
+        rc=$?
+    fi
+    if (( rc == 124 || rc >= 126 )); then
+        BUILDX_DETAIL="Buildx 检查超时、中断或无法执行（退出码 $rc）"
+    elif pkg_installed docker-buildx-plugin || pkg_installed docker-buildx; then
+        BUILDX_DETAIL="已安装 Buildx 但无法调用，请检查插件路径和执行权限"
+    else
+        case "${output,,}" in
+            *"buildx"*"not a docker command"*|*"unknown command"*"buildx"*|*"unknown subcommand"*"buildx"*)
+                BUILDX_STATE=missing
+                BUILDX_DETAIL="${BUILDX_SKIP_REASON:-未检测到 Buildx 命令}" ;;
+            *) BUILDX_DETAIL="无法确认 Buildx 状态（退出码 $rc）" ;;
+        esac
+    fi
 }
 
 # ============================================================
@@ -1108,6 +1174,9 @@ start_and_check_docker() {
 # 12. 检查 Docker
 # ============================================================
 ui_step 3 "Docker 引擎"
+BUILDX_SKIP_REASON=""
+BUILDX_STATE=unchecked
+DOCKER_PACKAGES=()
 COMPOSE_SOURCE="未判定"
 DOCKER_INSTALLED_FRESH=0
 
@@ -1152,14 +1221,21 @@ else
     configure_docker_repository
 
     apt_update
-    DOCKER_PACKAGES=()
     for package in docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin; do
         if pkg_installed "$package"; then
             info "保留已安装的 $package。"
             continue
         fi
-        verify_candidate "$package" docker
-        DOCKER_PACKAGES+=("$package=$VERIFIED_VERSION")
+        if [[ "$package" == docker-buildx-plugin ]]; then
+            if pkg_installed docker-buildx; then
+                info "保留发行版已安装的 docker-buildx。"
+            else
+                queue_buildx docker
+            fi
+        else
+            verify_candidate "$package" docker
+            DOCKER_PACKAGES+=("$package=$VERIFIED_VERSION")
+        fi
     done
     apt_install_safe "${DOCKER_PACKAGES[@]}"
     COMPOSE_SOURCE="Docker 官方 docker-compose-plugin"
@@ -1174,17 +1250,29 @@ else
 fi
 
 # ============================================================
-# 13. Docker Compose V2 检查
+# 13. Docker Buildx 与 Compose 检查
 # ============================================================
-ui_step 4 "Docker Compose"
+ui_step 4 "Docker Compose（必需）与 Buildx（推荐）"
 if (( DOCKER_INSTALLED_FRESH )); then
-
-    info "已随 Docker CE 安装 Compose，稍后统一验证。"
-
+    info "Docker CE 安装完成，稍后统一验证 Buildx 和 Compose。"
 else
+    NEED_BUILDX=0
+    NEED_COMPOSE=0
+    probe_buildx
+    case "$BUILDX_STATE" in
+        ready) ok "已检测到 Docker Buildx $BUILDX_VERSION，跳过安装。" ;;
+        missing)
+            if pkg_installed docker-ce-cli || pkg_installed docker.io || pkg_installed docker-cli; then
+                NEED_BUILDX=1
+                info "缺少推荐插件 Buildx，将检查可用版本。"
+            else
+                BUILDX_SKIP_REASON="无法确认 Docker CLI 安装渠道，请按原渠道安装 Buildx"
+                warn "$BUILDX_SKIP_REASON。"
+            fi ;;
+        unavailable) warn "$BUILDX_DETAIL，本次不重装该插件。" ;;
+    esac
 
     if timeout -k 2 10 docker compose version >/dev/null 2>&1; then
-
         if pkg_installed docker-compose-plugin; then
             COMPOSE_SOURCE="Docker 官方 docker-compose-plugin"
         elif pkg_installed docker-compose-v2; then
@@ -1195,45 +1283,48 @@ else
             COMPOSE_SOURCE="现有环境中的 Compose 插件"
         fi
         ok "已检测到 Docker Compose，跳过安装。"
-
     else
-
         compose_rc=$?
         if (( compose_rc >= 124 )); then
             die "Compose 版本检查超时、中断或无法执行（退出码 $compose_rc），已停止补装。"
         fi
-        warn "未检测到可用的 Docker Compose v2 或更高版本。"
         if pkg_installed docker-compose-plugin || pkg_installed docker-compose-v2; then
             die "已安装 Compose 插件但无法调用，请检查现有 CLI、插件路径和权限。"
         fi
-
-        if pkg_installed docker-ce-cli; then
-
-            info "已检测到 Docker CE CLI，准备补装 Compose 插件。"
-
-            configure_docker_repository
-
-            apt_update
-            verify_candidate docker-compose-plugin docker
-            apt_install_safe "docker-compose-plugin=$VERIFIED_VERSION"
-            COMPOSE_SOURCE="Docker 官方 docker-compose-plugin"
-
-        else
-
-            info "当前 Docker 来自其他安装渠道，将检查发行版提供的 Compose 软件包。"
-
-            if ! is_systemd; then
-                die "当前环境无法安全补装 Compose V2。"
-            fi
-
-            apt_update
-
-            install_distro_compose
-
-        fi
-
+        NEED_COMPOSE=1
+        info "缺少 Docker Compose v2 或更高版本，准备补装。"
     fi
 
+    if (( NEED_BUILDX || NEED_COMPOSE )); then
+        if pkg_installed docker-ce-cli; then
+            configure_docker_repository
+            apt_update
+            if (( NEED_BUILDX )); then
+                queue_buildx docker
+            fi
+            if (( NEED_COMPOSE )); then
+                verify_candidate docker-compose-plugin docker
+                DOCKER_PACKAGES+=("docker-compose-plugin=$VERIFIED_VERSION")
+                COMPOSE_SOURCE="Docker 官方 docker-compose-plugin"
+            fi
+        else
+            # 发行版 CLI 不混装 Docker CE 插件，也不替换现有引擎。
+            if (( NEED_COMPOSE )) && ! is_systemd; then
+                die "当前环境无法安全补装 Compose V2。"
+            fi
+            info "将检查发行版提供的 Docker 插件。"
+            apt_update
+            if (( NEED_BUILDX )); then
+                queue_buildx distro
+            fi
+            if (( NEED_COMPOSE )); then
+                queue_distro_compose
+            fi
+        fi
+        if (( ${#DOCKER_PACKAGES[@]} )); then
+            apt_install_safe "${DOCKER_PACKAGES[@]}"
+        fi
+    fi
 fi
 
 # ============================================================
@@ -1244,7 +1335,7 @@ ui_step 5 "最终验证"
 info "正在核对 dpkg 的软件包状态…"
 check_dpkg_audit
 
-info "正在验证基础命令、Docker 服务和 Compose 版本…"
+info "正在验证基础命令、Docker 服务、Buildx 和 Compose 版本…"
 
 for command_name in \
     curl \
@@ -1282,19 +1373,48 @@ if [[ ! "$COMPOSE_VERSION" =~ (^|[[:space:]])v?([0-9]+)\. ]] ||
     die "Docker Compose 版本无法核实或低于 v2。"
 fi
 
+# 仅跳过重复执行已失败的命令。新装、补装或原本可用的插件都要核验。
+if [[ "$BUILDX_STATE" != unavailable ]]; then
+    probe_buildx
+fi
+if [[ "$BUILDX_STATE" == ready ]]; then
+    if pkg_installed docker-buildx-plugin; then
+        BUILDX_SOURCE="Docker 官方 docker-buildx-plugin"
+    elif pkg_installed docker-buildx; then
+        BUILDX_SOURCE="发行版 docker-buildx"
+    else
+        BUILDX_SOURCE="现有环境中的 Buildx 插件"
+    fi
+fi
+
 # ============================================================
 # 15. 输出结果
 # ============================================================
 
 ui_title "检查结果" "v${SCRIPT_VERSION}"
-ok "系统依赖安装及检查全部通过。"
+if [[ "$BUILDX_STATE" == ready ]]; then
+    ok "系统依赖安装及检查全部通过。"
+else
+    ok "必需依赖检查通过，Docker 和 Compose 可用。"
+    if [[ "$BUILDX_STATE" == missing ]]; then
+        warn "未检测到推荐插件 Buildx，本机镜像构建可能受影响。"
+    else
+        warn "未能验证推荐插件 Buildx，本机镜像构建可能受影响。"
+    fi
+fi
 printf '\n'
-ui_field "系统版本" "$OS_PRETTY"
-ui_field "系统架构" "$ARCH"
-ui_field "基础依赖" "ca-certificates、curl、git、python3"
-ui_field "引擎版本" "$DOCKER_VERSION"
-ui_field "插件版本" "$COMPOSE_VERSION"
-ui_field "插件来源" "$COMPOSE_SOURCE"
-ui_field "服务状态" "Docker 运行正常"
+ui_field "系统版本    " "$OS_PRETTY"
+ui_field "系统架构    " "$ARCH"
+ui_field "基础依赖    " "ca-certificates、curl、git、python3"
+ui_field "引擎版本    " "$DOCKER_VERSION"
+ui_field "Compose 版本" "$COMPOSE_VERSION"
+ui_field "Compose 来源" "$COMPOSE_SOURCE"
+if [[ "$BUILDX_STATE" == ready ]]; then
+    ui_field "Buildx 版本 " "$BUILDX_VERSION"
+    ui_field "Buildx 来源 " "$BUILDX_SOURCE"
+else
+    ui_field "Buildx 状态 " "$BUILDX_DETAIL"
+fi
+ui_field "服务状态    " "Docker 运行正常"
 ui_rule
 printf '\n'
