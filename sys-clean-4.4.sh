@@ -709,6 +709,8 @@ prepare_apt_guard() {
                 sub(/\)$/, "", version)
             } else {
                 if ($1 !~ /^(Remv|Purg)$/ || $3 !~ /^\[.+\]$/) exit 1
+                # 再次拦截两种 Buildx 包名，包括带架构后缀的包。
+                if (parts[1] ~ /^docker-buildx(-plugin)?$/) exit 1
                 version = substr($3,2,length($3)-2)
             }
             if (version !~ /^[0-9A-Za-z.+:~-]+$/) exit 1
@@ -779,6 +781,8 @@ apt_is_busy() {
 # 只接受删除动作。可选插件不得连带删除其他包，autoremove 不得触及明确保留的组件。
 review_removals() {
     local simulation="$1" target="${2:-}" running
+    # 单独卸载仅允许 Model Runner。自动移除仍按下方规则保护全部 Docker 包。
+    [[ -z "$target" || "$target" == docker-model-plugin ]] || return 1
     running="$(uname -r)" || return 1
     LC_ALL=C awk -v target="$target" -v running="$running" '
         $1=="Inst" || $1=="Conf" { bad=1 }
@@ -851,85 +855,68 @@ report_apt_index_policy() {
     info "已保留 /var/lib/apt/lists 中的索引，未执行 apt-get update。"
 }
 
-review_optional_packages() {
-    local pkg simulation current_simulation failed=0
-    local candidates=(docker-model-plugin docker-buildx-plugin)
+review_model_plugin() {
+    local pkg=docker-model-plugin pkg_state rc simulation current_simulation
+    if pkg_state="$(dpkg-query -W -f='${db:Status-Status}' "$pkg" 2>/dev/null)"; then
+        [[ "$pkg_state" == installed ]] || return 0
+    else
+        rc=$?
+        (( rc == 1 )) && return 0
+        warn "无法查询插件状态：$pkg"
+        return 1
+    fi
 
-    ui_title "Docker 可选插件" "逐项确认"
-    printf '  %s\n' "如需使用 Model Runner 或在本机构建镜像，请保留相应插件。" \
-                  "Docker 核心和 Compose 会保留。"
+    ui_title "Docker 可选插件" "Model Runner"
+    printf '  %s\n' "如需在本机运行 AI 模型，请保留 $pkg。" \
+                  "Docker 核心、Buildx 和 Compose 会保留。"
     printf '\n'
-
-    for pkg in "${candidates[@]}"; do
-        local pkg_state rc
-        if pkg_state="$(dpkg-query -W -f='${db:Status-Status}' "$pkg" 2>/dev/null)"; then
-            [[ "$pkg_state" == installed ]] || continue
-        else
-            rc=$?
-            if (( rc != 1 )); then warn "无法查询插件状态：$pkg"; failed=1; fi
-            continue
-        fi
-
-        case "$pkg" in
-            docker-model-plugin) echo "  $pkg    Docker Model Runner 插件" ;;
-            docker-buildx-plugin) echo "  $pkg    在本机构建镜像时可能需要" ;;
-        esac
-
-        if apt_is_busy; then
-            warn "APT 或 dpkg 正忙或锁状态不明，已跳过 $pkg。"
-            failed=1
-            continue
-        fi
-
-        if ! confirm "先预览 $pkg 的卸载计划？"; then
-            info "保留 $pkg。"
-            continue
-        fi
-
-        if ! simulation="$(LC_ALL=C apt-get -s purge "$pkg" 2>&1)"; then
-            warn "$pkg 卸载模拟失败，跳过。"
-            printf '%s\n' "$simulation"
-            failed=1
-            continue
-        fi
-
+    if apt_is_busy; then
+        warn "APT 或 dpkg 正忙或锁状态不明，已跳过 $pkg。"
+        return 1
+    fi
+    if ! confirm "先预览 $pkg 的卸载计划？"; then
+        info "保留 $pkg。"
+        return 0
+    fi
+    if ! simulation="$(LC_ALL=C apt-get -s purge "$pkg" 2>&1)"; then
+        warn "$pkg 卸载模拟失败，已跳过。"
         printf '%s\n' "$simulation"
-        if ! review_removals "$simulation" "$pkg"; then
-            warn "未能确认计划只卸载 $pkg，已取消卸载。"
-            failed=1
-            continue
-        fi
+        return 1
+    fi
+    printf '%s\n' "$simulation"
+    if ! review_removals "$simulation" "$pkg"; then
+        warn "未能确认计划只卸载 $pkg，已取消卸载。"
+        return 1
+    fi
+    if ! confirm "按计划卸载 $pkg 并清除软件包配置？"; then
+        info "保留 $pkg。"
+        return 0
+    fi
+    if apt_is_busy; then
+        warn "APT 或 dpkg 正忙或锁状态不明，已取消卸载 $pkg。"
+        return 1
+    fi
+    # 再次模拟并核对删除清单，避免按过期预览执行 purge。
+    if ! current_simulation="$(LC_ALL=C apt-get -s purge "$pkg" 2>&1)"; then
+        warn "$pkg 执行前重新模拟失败，已取消卸载。"
+        printf '%s\n' "$current_simulation"
+        return 1
+    fi
+    if [[ "$current_simulation" != "$simulation" ]]; then
+        warn "$pkg 确认后 APT 删除计划已变化，已取消卸载。"
+        printf '%s\n' "$current_simulation"
+        return 1
+    fi
+    if ! execute_reviewed_removal "$current_simulation" purge "$pkg"; then
+        warn "$pkg 卸载失败，请检查 APT 输出。"
+        return 1
+    fi
+    log "$pkg 已卸载。"
+}
 
-        if confirm "按计划卸载 $pkg 并清除软件包配置？"; then
-            if apt_is_busy; then
-                warn "APT 或 dpkg 正忙或锁状态不明，已取消卸载 $pkg。"
-                failed=1
-                continue
-            fi
-            # 再次模拟并核对删除清单，避免按过期预览执行 purge。
-            if ! current_simulation="$(LC_ALL=C apt-get -s purge "$pkg" 2>&1)"; then
-                warn "$pkg 执行前重新模拟失败，已取消卸载。"
-                printf '%s\n' "$current_simulation"
-                failed=1
-                continue
-            fi
-            if [[ "$current_simulation" != "$simulation" ]]; then
-                warn "$pkg 确认后 APT 删除计划已变化，已取消卸载。"
-                printf '%s\n' "$current_simulation"
-                failed=1
-                continue
-            fi
-            if execute_reviewed_removal "$current_simulation" purge "$pkg"; then
-                log "$pkg 已卸载。"
-            else
-                warn "$pkg 卸载失败，请检查 APT 输出。"
-                failed=1
-            fi
-        else
-            info "保留 $pkg。"
-        fi
-    done
-
+review_optional_packages() {
+    local failed=0
+    review_model_plugin || failed=1
     echo
     ui_section "已安装的开发组件" "仅列出，不自动卸载"
     dpkg-query -W -f='${binary:Package}\t${Version}\n' \
@@ -1124,15 +1111,16 @@ system_cleanup() {
         printf '               %s\n' "以及 AriNode 的发布临时目录"
         ui_field "系统规则 " "系统临时文件另按本机 systemd-tmpfiles 规则处理"
         if [[ "$scheduled" == "1" ]]; then
-            ui_field "软件卸载 " "定时任务跳过依赖和 Docker 可选插件卸载"
+            ui_field "软件卸载 " "定时任务不卸载软件包"
         else
-            ui_field "另行确认 " "无用依赖和 Docker 可选插件先模拟，确认后才卸载"
+            ui_field "另行确认 " "无用依赖和 Model Runner 插件先模拟，确认后才卸载"
         fi
         printf '\n'
         ui_section "保留范围"
         printf '  %s\n' "当前内核、必要软件、活动日志、SSH 密钥、账户和网络配置" \
                       "AriNode、Xboard 等项目的配置、证书和业务文件" \
-                      "Docker 核心、Compose、containerd、容器、镜像、卷和业务目录" \
+                      "Docker 引擎、CLI、Buildx、Compose 和 containerd" \
+                      "Docker 容器、镜像、数据卷和业务目录" \
                       "GCC、G++ 和内核头文件不会自动卸载。"
         ui_line '1;33' '[注意]' '  临时目录中的文件可能被删除，请先移走需要长期保存的数据。'
     fi
@@ -2728,6 +2716,7 @@ usage() {
     确认时输入 y 或 yes 继续，直接回车选择否。
     手动、定时和日志清理共用一把锁。深度清理保留 APT 索引。
     系统通过 /proc 核对占用。没有 Python 3 时保留需逐项核验的文件。
+    深度清理保留 Buildx 和 Compose，仅可单独卸载 Model Runner 插件。
     只操作本机默认 Docker 服务和可核实的本机 Builder。
 EOF
 }
